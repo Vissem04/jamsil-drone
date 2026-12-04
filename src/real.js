@@ -3,6 +3,9 @@ import * as THREE from 'three';
 import { TilesRenderer, WGS84_ELLIPSOID } from '3d-tiles-renderer';
 import { GoogleCloudAuthPlugin, GLTFExtensionsPlugin, TileCompressionPlugin, UnloadTilesPlugin, ReorientationPlugin } from '3d-tiles-renderer/plugins';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
+import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
+import basisJs from 'embed:basis-js';
+import basisWasm from 'embed:basis-wasm';
 import dracoWrapper from 'embed:draco-wrapper';
 import dracoWasm from 'embed:draco-wasm';
 import { fetchBuildings, buildBuildings, OSM_BBOX } from './osm.js';
@@ -41,6 +44,25 @@ async function diagnose(apiKey, fallback) {
   if (r.ok) return `키와 Map Tiles API 설정은 정상입니다. 지도 조각을 받는 중 문제가 생겼습니다.\n[${fallback}]`;
   let body = ''; try { body = await r.text(); } catch (e) { /* 무시 */ }
   return explain(r.status, body);
+}
+
+// 브이월드 3D 건물 (표준 3D Tiles: b3dm + Draco + KTX2 텍스처, 키 불필요)
+// 주소는 브이월드 WebGL 지도에서 쓰는 비공개 경로 → 바뀌면 여기만 수정
+export const VWORLD_TILESETS = [
+  'https://cdn.vworld.kr/TDServer/services/map4/TG9ENA.json', // LoD4 (사진 외벽)
+  'https://cdn.vworld.kr/TDServer/services/map4/TG9EMw.json', // LoD3
+];
+
+// KTX2 텍스처 변환기를 번들에 내장 (외부 CDN 없이)
+function makeKtx2(renderer) {
+  const manager = new THREE.LoadingManager();
+  const js = URL.createObjectURL(new Blob([basisJs], { type: 'text/javascript' }));
+  const wasm = URL.createObjectURL(new Blob([basisWasm], { type: 'application/wasm' }));
+  manager.setURLModifier((u) => (u.endsWith('basis_transcoder.js') ? js : u.endsWith('basis_transcoder.wasm') ? wasm : u));
+  const k = new KTX2Loader(manager);
+  k.setTranscoderPath('embedded/');
+  k.detectSupport(renderer);
+  return k;
 }
 
 const D2R = Math.PI / 180;
@@ -117,11 +139,14 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
   const ray = new THREE.Raycaster(); ray.firstHitOnly = true;
   const down = new THREE.Vector3(0, -1, 0), o = new THREE.Vector3(), d = new THREE.Vector3();
   const bgroup = new THREE.Group(); bgroup.name = 'osm'; scene.add(bgroup);
-  const targets = [tiles.group, bgroup];
   function cast(ox, oy, oz, dx, dy, dz, far, terrainOnly = false) {
     if (!rootLoaded) return null;
     ray.set(o.set(ox, oy, oz), d.set(dx, dy, dz).normalize()); ray.far = far;
-    return (terrainOnly ? ray.intersectObject(tiles.group, true) : ray.intersectObjects(targets, true))[0] || null;
+    if (terrainOnly) return ray.intersectObject(tiles.group, true)[0] || null;
+    const t = [tiles.group];
+    if (bgroup.visible) t.push(bgroup);
+    if (vtiles) t.push(vtiles.group);
+    return ray.intersectObjects(t, true)[0] || null;
   }
   function surfaceY(x, z, fromY = 2500) { const h = cast(x, fromY, z, 0, -1, 0, fromY + 500); return h ? h.point.y : null; }
 
@@ -183,6 +208,74 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
     console.info(`OSM 건물 ${res.count}개, ${(performance.now() - t0).toFixed(0)}ms`);
   }
 
+  // ── 브이월드 3D 건물 (사진 외벽). 실패하면 OSM 건물 유지 ──
+  const vw = { state: 'loading', models: 0, error: '', url: '', offset: 0, aligned: false };
+  const ktx = makeKtx2(renderer);
+  const voff = new THREE.Group(); voff.name = 'vworld'; holder.add(voff);
+  let vtiles = null, vIdx = 0;
+  const vsamples = [], vpending = [];
+    function startVWorld() {
+    if (vIdx >= VWORLD_TILESETS.length) { vw.state = 'error'; return; }
+    vw.url = VWORLD_TILESETS[vIdx];
+    const t = new TilesRenderer(vw.url);
+    t.registerPlugin(new GLTFExtensionsPlugin({ dracoLoader: draco, ktxLoader: ktx, autoDispose: false }));
+    t.registerPlugin(new UnloadTilesPlugin());
+    t.registerPlugin(new ReorientationPlugin({ lat: ORIGIN.lat * D2R, lon: ORIGIN.lon * D2R, height: 0, recenter: true }));
+    t.errorTarget = 16;
+    t.lruCache.maxBytesSize = (matchMedia('(pointer: coarse)').matches ? 0.4 : 0.7) * 1024 ** 3;
+    t.lruCache.minBytesSize = t.lruCache.maxBytesSize * 0.75;
+    let vroot = false;
+    t.addEventListener('load-root-tileset', () => { vroot = true; vw.state = 'root'; });
+    t.addEventListener('load-error', (e) => {
+      const msg = String(e?.error?.message || e?.error || '알 수 없는 오류');
+      if (!vroot) {
+        vw.error = `${vw.url.split('/').pop()}: ${msg}`;
+        console.warn('브이월드 타일셋 실패:', vw.error);
+        voff.remove(t.group); t.dispose(); vtiles = null; vIdx++; startVWorld();
+      }
+    });
+    t.addEventListener('load-model', (e) => {
+      vw.models++;
+      if (vw.models === 1) { vw.state = 'done'; bgroup.visible = false; fcache = { x: 1e9, z: 1e9, y: 1e9, v: 0 }; for (const r of rings) r.fixed = false; }
+      if (!vw.aligned && e.scene) vpending.push(e.scene);
+    });
+    voff.add(t.group);
+    vtiles = t;
+  }
+  // 브이월드 건물 바닥 높이를 Google 지형 높이에 맞춤 (높이 기준 차이 보정)
+  function sampleAlign(obj) {
+    obj.updateMatrixWorld(true);
+    // 30m 칸마다 가장 낮은 꼭짓점(=건물 바닥) → 그 자리 Google 지형 높이와 비교
+    const cells = new Map(), pv = new THREE.Vector3();
+    obj.traverse((m) => {
+      const pos = m.isMesh && m.geometry && m.geometry.getAttribute('position');
+      if (!pos) return;
+      const step = Math.max(1, Math.floor(pos.count / 3000));
+      for (let i = 0; i < pos.count; i += step) {
+        pv.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld);
+        const k = Math.floor(pv.x / 30) + ',' + Math.floor(pv.z / 30);
+        const c = cells.get(k);
+        if (!c || pv.y < c.y) cells.set(k, { x: pv.x, y: pv.y, z: pv.z });
+      }
+    });
+    let n = 0;
+    for (const c of cells.values()) {
+      if (n++ > 12) break;
+      const h = cast(c.x, 3000, c.z, 0, -1, 0, 6000, true);
+      if (h) vsamples.push(c.y - h.point.y);
+    }
+    if (vsamples.length >= 5) {
+      const m = [...vsamples].sort((a, b) => a - b)[vsamples.length >> 1];
+      vsamples.length = 0;
+      voff.position.y -= m; voff.updateMatrixWorld(true); vw.offset = voff.position.y;
+      fcache = { x: 1e9, z: 1e9, y: 1e9, v: 0 };
+      for (const r of rings) r.fixed = false;
+      if (Math.abs(m) < 0.5) vw.aligned = true;
+      else sampleAlign(obj); // 같은 조각으로 한 번 더 확인
+    }
+  }
+  startVWorld();
+
   let fcache = { x: 1e9, z: 1e9, y: 1e9, v: 0 };
   return {
     kind: 'real', tiles, home, rings, landmarks,
@@ -197,9 +290,14 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
       cam.updateMatrixWorld();
       tiles.setCamera(cam); tiles.setResolutionFromRenderer(cam, renderer);
       tiles.update();
+      if (vtiles) { vtiles.setCamera(cam); vtiles.setResolutionFromRenderer(cam, renderer); vtiles.update(); }
+      // 지형 보정이 끝난 뒤 브이월드 높이 맞춤 (한 프레임에 한 조각씩)
+      if (calibrated && vpending.length) { const sc = vpending.shift(); if (!vw.aligned && sc.parent) sampleAlign(sc); if (vw.aligned) vpending.length = 0; }
       if (!calibrated) calibrate();
       else if (osm.data && osm.state === 'loading') { try { buildOsm(); } catch (e) { osm.state = 'error'; osm.error = String(e.message || e); osm.data = null; console.warn('OSM 건물 생성 실패:', e); } }
     },
+    get vworld() { return { ...vw }; },
+    ktxReady() { return ktx.init().then(() => true); },
     get osm() { return { state: osm.state, count: osm.count, error: osm.error }; },
     fixRing,
     floorAt(x, z, y) {
@@ -229,7 +327,7 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
       const vn = s.vx * n.x + s.vy * n.y + s.vz * n.z;
       if (vn < 0) { s.vx -= vn * n.x; s.vy -= vn * n.y; s.vz -= vn * n.z; }
     },
-    attributions() { const g = tiles.getAttributions().filter((a) => a.type === 'string').map((a) => a.value).join(' · '); return [g, osm.state === 'done' ? '건물 © OpenStreetMap 기여자' : ''].filter(Boolean).join(' · '); },
+    attributions() { const g = tiles.getAttributions().filter((a) => a.type === 'string').map((a) => a.value).join(' · '); return [g, vw.state === 'done' ? '건물 3D 출처: 브이월드' : osm.state === 'done' ? '건물 © OpenStreetMap 기여자' : ''].filter(Boolean).join(' · '); },
     animate() {},
     setNight() {},
     resize() { tiles.setResolutionFromRenderer(camera, renderer); },

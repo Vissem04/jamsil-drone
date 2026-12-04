@@ -6,6 +6,7 @@
 - `release/jamsil-drone.html`을 크롬(PC·태블릿)에서 엽니다.
 - **실사 지도**: 시작 화면에 Google Maps Platform API 키(Map Tiles API 사용 설정)를 붙여넣고 저장 → Google 실사 3D 타일로 실제 잠실을 비행합니다. 키는 그 브라우저의 localStorage에만 저장됩니다.
   - Google 실사 타일은 **한국 건물 입체를 제공하지 않아** 위성사진 입힌 지형만 나옵니다. 그래서 OpenStreetMap(Overpass API)의 실제 건물 윤곽·높이·층수로 입체 건물을 세우고, 롯데월드타워는 데이터에 없으면 직접 만든 모델로 세웁니다. 건물 데이터는 처음 한 번 받아 브라우저 캐시에 저장합니다.
+  - 브이월드 3D 건물(표준 3D Tiles, 사진 외벽, 키 불필요)을 먼저 시도합니다. 받아지면 OSM 건물을 숨기고, 높이 기준 차이(지오이드 등)는 Google 지형에 맞춰 자동 보정합니다. 브이월드는 해외 접속을 막으므로 한국에서만 동작할 수 있고, 주소는 비공개 경로라 바뀔 수 있습니다(`src/real.js`의 `VWORLD_TILESETS`). 브이월드 이용약관상 3D 데이터 이용 조건이 명확하지 않으니 개인 비상업 용도로만 쓰세요.
 - **근사 지도**: 키 없이 바로 비행 (손으로 배치한 랜드마크 + 절차 생성 도시).
 
 ## 조작
@@ -16,7 +17,7 @@ W/S 상승·하강, A/D 회전, 방향키 전진·이동, Shift 스포츠, C 카
 npm install
 npm run build            # dist/index.html 생성
 node scripts/e2e.mjs     # 근사 지도 시나리오 10개 (Playwright)
-node scripts/e2e-real.mjs  # 실사 모드 시나리오 20개 (Google 서버를 가짜 타일로 가로채 검증)
+node scripts/e2e-real.mjs  # 실사 모드 시나리오 26개 (Google 서버를 가짜 타일로 가로채 검증)
 ```
 - `src/world.js` 근사 지도, `src/real.js` 실사 지도(3d-tiles-renderer + GoogleCloudAuthPlugin), `src/osm.js` OpenStreetMap 건물, `src/drone.js` 비행 물리, `src/main.js` 렌더·입력·HUD·미션.
 - 좌표: 원점 = 롯데월드타워(37.51253, 127.1025), +X 동, -Z 북, +Y 위. 실사 모드는 이착륙장 지면을 0m로 보정.

@@ -510,13 +510,13 @@ function sweep(prev) {
   if (!was && drone.crashed) onCrash();
 }
 let realT = 0;
-function bstat() { const o = world.osm; if (!o) return ''; return o.state === 'done' ? ` · 건물 ${o.count.toLocaleString()}` : o.state === 'error' ? ' · 건물 못 받음' : ' · 건물 받는 중'; }
+function bstat() { const v = world.vworld; if (v && v.state === 'done') return ` · 브이월드 건물 ${v.models}`; const o = world.osm; if (!o) return ''; return o.state === 'done' ? ` · 건물 ${o.count.toLocaleString()}` : o.state === 'error' ? ' · 건물 못 받음' : ' · 건물 받는 중'; }
 function tileStat() {
   const s = world.stats();
   const full = s.mb > s.capMb * 0.97;
   $('tTiles').textContent = `지형 ${s.mb.toFixed(s.mb < 10 ? 1 : 0)}MB${s.downloading ? ` · 받는 중 ${s.downloading}` : ''}${s.tileErrors ? ` · 오류 ${s.tileErrors}` : ''}${full ? ' · 메모리 가득' : ''}${bstat()}`;
   $('tTiles').classList.toggle('hot', !!s.tileErrors || full);
-  $('tTiles').title = [s.firstTileError, world.osm && world.osm.error].filter(Boolean).join('\n');
+  $('tTiles').title = [s.firstTileError, world.vworld && world.vworld.error && '브이월드: ' + world.vworld.error, world.osm && world.osm.error].filter(Boolean).join('\n');
 }
 function realFrame(dt) {
   if (!REAL) return;
@@ -561,7 +561,8 @@ window.__sim = {
   rings: () => RINGS.map(({ x, y, z }) => ({ x, y, z })),
   info: () => ({ buildings: world.buildingCount, trees: world.treeCount, map: REAL ? 'real' : 'proc' }),
   render: () => render(1 / 60),
-  real: () => ({ map: REAL ? 'real' : 'proc', ready: REAL ? world.ready : true, failed: REAL ? world.failed : false, home: { x: HOME.x, z: HOME.z }, homeFloor: world.floorAt ? world.floorAt(HOME.x, HOME.z, 1000) : 0, osm: REAL ? world.osm : null }),
+  ktxReady: () => (REAL ? world.ktxReady() : Promise.resolve(false)),
+  real: () => ({ map: REAL ? 'real' : 'proc', ready: REAL ? world.ready : true, failed: REAL ? world.failed : false, home: { x: HOME.x, z: HOME.z }, homeFloor: world.floorAt ? world.floorAt(HOME.x, HOME.z, 1000) : 0, osm: REAL ? world.osm : null, vworld: REAL ? world.vworld : null }),
   floor: (x, z) => (world.floorAt ? world.floorAt(x, z, 1000) : 0),
   fps: () => fps,
 };

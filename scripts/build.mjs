@@ -21,9 +21,18 @@ try {
       setup(b) {
         const dir = path.join(root, 'node_modules/three/examples/jsm/libs/draco/gltf');
         b.onResolve({ filter: /^embed:draco-/ }, (a) => ({ path: a.path.slice(6), namespace: 'embed' }));
-        b.onLoad({ filter: /.*/, namespace: 'embed' }, (a) => a.path === 'draco-wasm'
-          ? { contents: fs.readFileSync(path.join(dir, 'draco_decoder.wasm')), loader: 'binary' }
-          : { contents: fs.readFileSync(path.join(dir, 'draco_wasm_wrapper.js'), 'utf8'), loader: 'text' });
+        b.onResolve({ filter: /^embed:basis-/ }, (a) => ({ path: a.path.slice(6), namespace: 'embed' }));
+        const basis = path.join(root, 'node_modules/three/examples/jsm/libs/basis');
+        const files = {
+          'draco-wasm': [path.join(dir, 'draco_decoder.wasm'), 'binary'],
+          'draco-wrapper': [path.join(dir, 'draco_wasm_wrapper.js'), 'text'],
+          'basis-wasm': [path.join(basis, 'basis_transcoder.wasm'), 'binary'],
+          'basis-js': [path.join(basis, 'basis_transcoder.js'), 'text'],
+        };
+        b.onLoad({ filter: /.*/, namespace: 'embed' }, (a) => {
+          const [f, loader] = files[a.path];
+          return { contents: loader === 'text' ? fs.readFileSync(f, 'utf8') : fs.readFileSync(f), loader };
+        });
       },
     }],
     target: 'es2020',

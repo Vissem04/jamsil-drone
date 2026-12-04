@@ -11,18 +11,18 @@ const OUT = path.join(ROOT, 'test-output');
 fs.mkdirSync(OUT, { recursive: true });
 
 // ── 가짜 타일셋: 지면 4km + 상자 A(동쪽 300m, 높이 200m) + 상자 B(북쪽 300m, 높이 100m)
-const LAT = 37.51253 * Math.PI / 180, LON = 127.1025 * Math.PI / 180, H = 40;
-function enuToEcef() {
+const LAT = 37.51253 * Math.PI / 180, LON = 127.1025 * Math.PI / 180, H0 = 40;
+function enuToEcef(H = H0) {
   const a = 6378137, e2 = 6.69437999014e-3, sp = Math.sin(LAT), cp = Math.cos(LAT), sl = Math.sin(LON), cl = Math.cos(LON);
   const N = a / Math.sqrt(1 - e2 * sp * sp);
   const X = (N + H) * cp * cl, Y = (N + H) * cp * sl, Z = (N * (1 - e2) + H) * sp;
   return [-sl, cl, 0, 0, -sp * cl, -sp * sl, cp, 0, cp * cl, cp * sl, sp, 0, X, Y, Z, 1];
 }
-function makeGlb(withBoxes = true) {
+function makeGlb(withBoxes = true, vw = false) {
   const pos = [], idx = [];
   const quad = (a, b, c, d) => { const o = pos.length / 3; pos.push(...a, ...b, ...c, ...d); idx.push(o, o + 1, o + 2, o, o + 2, o + 3); };
   // glTF 좌표: x=동, y=위, z=남
-  quad([-2000, 0, 2000], [2000, 0, 2000], [2000, 0, -2000], [-2000, 0, -2000]);
+  if (!vw) quad([-2000, 0, 2000], [2000, 0, 2000], [2000, 0, -2000], [-2000, 0, -2000]);
   const box = (e, n, s, h) => {
     const x0 = e - s / 2, x1 = e + s / 2, z0 = -n - s / 2, z1 = -n + s / 2;
     quad([x0, 0, z1], [x1, 0, z1], [x1, h, z1], [x0, h, z1]);
@@ -31,7 +31,8 @@ function makeGlb(withBoxes = true) {
     quad([x0, 0, z0], [x0, 0, z1], [x0, h, z1], [x0, h, z0]);
     quad([x0, h, z1], [x1, h, z1], [x1, h, z0], [x0, h, z0]);
   };
-  if (withBoxes) { box(300, 0, 50, 200); box(0, 300, 40, 100); }
+  if (vw) { box(-300, -300, 40, 50); box(-450, -300, 30, 30); box(-300, -450, 30, 30); box(-450, -450, 30, 30); box(-600, -300, 30, 30); box(-300, -600, 30, 30); }
+  else if (withBoxes) { box(300, 0, 50, 200); box(0, 300, 40, 100); }
   const pb = Buffer.from(new Float32Array(pos).buffer), ib = Buffer.from(new Uint16Array(idx).buffer);
   const ipad = Buffer.alloc((4 - (ib.length % 4)) % 4);
   const bin = Buffer.concat([pb, ib, ipad]);
@@ -79,6 +80,15 @@ async function dracoGlb(buf) {
 }
 const glb = await dracoGlb(rawGlb);
 const coarseGlb = await dracoGlb(makeGlb(false));
+// 가짜 브이월드: b3dm(헤더 + glb), 높이 기준을 일부러 23m 어긋나게 (지오이드 차이 흉내) → 자동 보정 확인
+function b3dm(glbBuf) {
+  let ft = Buffer.from(JSON.stringify({ BATCH_LENGTH: 0 })); ft = Buffer.concat([ft, Buffer.alloc((8 - ((28 + ft.length) % 8)) % 8, 0x20)]);
+  const h = Buffer.alloc(28); h.write('b3dm', 0); h.writeUInt32LE(1, 4); h.writeUInt32LE(28 + ft.length + glbBuf.length, 8); h.writeUInt32LE(ft.length, 12);
+  return Buffer.concat([h, ft, glbBuf]);
+}
+const vwB3dm = b3dm(await dracoGlb(makeGlb(false, true)));
+const vwTileset = { asset: { version: '1.0' }, geometricError: 200, root: { transform: enuToEcef(H0 + 23), boundingVolume: { sphere: [0, 0, 0, 2000] }, geometricError: 100, refine: 'REPLACE', children: [
+  { boundingVolume: { sphere: [-400, 0, 400, 600] }, geometricError: 0, content: { uri: 'bld/0.b3dm' } } ] } };
 console.log(`mock glb: raw ${rawGlb.length}B → draco ${glb.length}B, KHR_draco=${glb.includes('KHR_draco_mesh_compression')}`);
 
 const results = [];
@@ -119,6 +129,14 @@ async function open(mode) {
     if (u.pathname.endsWith('coarse.glb')) return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: coarseGlb });
     if (u.pathname.endsWith('jamsil.glb')) return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: glb });
     return route.fulfill({ status: 404, body: '' });
+  });
+  await page.route('https://cdn.vworld.kr/**', (route) => {
+    const u = new URL(route.request().url());
+    if (mode !== 'vw') return route.abort('connectionreset'); // 해외 접속 차단처럼
+    const cors = { 'Access-Control-Allow-Origin': '*' };
+    if (u.pathname.endsWith('TG9ENA.json')) return route.fulfill({ status: 200, headers: cors, contentType: 'application/json', body: JSON.stringify(vwTileset) });
+    if (u.pathname.endsWith('.b3dm')) return route.fulfill({ status: 200, headers: cors, contentType: 'application/octet-stream', body: vwB3dm });
+    return route.fulfill({ status: 404, headers: cors, body: '' });
   });
   await page.route('**/api/interpreter', (route) => { osmHits++; return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(osmMock) }); });
   // 실제 사용 흐름처럼: 페이지 열기 → 키 저장 → 다시 불러오기
@@ -171,10 +189,30 @@ try {
   rec('R8. 출처 표기', /Google/.test(attrib) && /OpenStreetMap/.test(attrib), `"${attrib}"`);
   const ovl = await page.evaluate(() => document.getElementById('maperr').classList.contains('show'));
   rec('R11. 조각 하나 실패해도 오류 화면 없음 (Draco 조각 정상 표시)', !ovl, `maperr shown=${ovl}`);
-  const realErr = errors.filter((e) => !/broken\.glb|status of 500|Failed to load resource|oops|error code 500/i.test(e));
+  // 이 시나리오에서 브이월드는 해외 차단처럼 일부러 끊음 → 그 접속 실패 로그만 제외
+  const realErr = errors.filter((e) => !/broken\.glb|status of 500|Failed to load resource|oops|error code 500|Failed to fetch/i.test(e));
   rec('R9. 콘솔 오류 없음', realErr.length === 0, realErr.slice(0, 3).join(' | ') || 'none');
   await ctx.close();
 } catch (e) { rec('실사 모드 시나리오', false, String(e).slice(0, 300)); }
+
+// 브이월드 3D 건물: 표준 3D Tiles 로드 + 높이 자동 보정 + OSM 숨김 + 충돌
+try {
+  const { ctx, page, errors } = await open('vw');
+  await page.waitForFunction(() => window.__sim.real().ready, null, { timeout: 60000 });
+  const ok = await page.waitForFunction(() => { const v = window.__sim.real().vworld; return v && v.state === 'done' && v.aligned; }, null, { timeout: 40000 }).then(() => true).catch(() => false);
+  const v = await page.evaluate(() => { const s = window.__sim; return { vw: s.real().vworld, b: s.floor(-300, 300), osmW: s.floor(-300, 0) }; });
+  rec('R17. 브이월드 3D 건물 로드·높이 자동 보정(23m 어긋남)', ok && Math.abs(v.b - 50) < 1.5 && Math.abs(v.vw.offset + 23) < 1.5, `state=${v.vw.state} models=${v.vw.models} 보정=${v.vw.offset.toFixed(1)}m(기대 -23) 건물높이=${v.b.toFixed(1)}(기대 50)`);
+  rec('R18. 브이월드 성공 시 OSM 건물 숨김', Math.abs(v.osmW) < 1, `OSM 자리 높이=${v.osmW.toFixed(1)}(기대 0)`);
+  const k = await page.evaluate(() => window.__sim.ktxReady().then(() => 'ok', (e) => String(e)));
+  rec('R19. KTX2 텍스처 변환기(내장) 초기화', k === 'ok', k);
+  const vc = await page.evaluate(() => { const s = window.__sim; s.reset(); s.teleport(-200, 25, 300, Math.PI / 2); s.setInput({ pitch: 1, sport: true }); return s.advance(10); });
+  rec('R20. 브이월드 건물 측면 충돌', vc.crashed && vc.x > -281, `crashed=${vc.crashed} reason="${vc.crashReason}" x=${vc.x.toFixed(1)}`);
+  const attrib = await page.textContent('#attrib');
+  rec('R21. 브이월드 출처 표기', /브이월드/.test(attrib), `"${attrib}"`);
+  const realErr = errors.filter((e) => !/broken\.glb|status of 500|Failed to load resource|oops|error code 500/i.test(e));
+  rec('R22. 브이월드 모드 콘솔 오류 없음', realErr.length === 0, realErr.slice(0, 3).join(' | ') || 'none');
+  await ctx.close();
+} catch (e) { rec('브이월드 시나리오', false, String(e).slice(0, 300)); }
 
 const cases = [
   ['bad', '키가 유효하지 않습니다'], ['blocked', 'API 제한사항'], ['referrer', '리퍼러'], ['disabled', '사용 설정되지 않았습니다'], ['network', '연결하지 못했습니다'],
