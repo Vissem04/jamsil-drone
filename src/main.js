@@ -71,7 +71,10 @@ function applySky() {
 let world = null;
 let KEY = '', MAPSEL = 'proc';
 try { KEY = localStorage.getItem('jamsil-gkey') || ''; MAPSEL = localStorage.getItem('jamsil-map') || (KEY ? 'real' : 'proc'); } catch (e) { /* 저장소 없음 */ }
-const REAL = MAPSEL === 'real' && !!KEY;
+// claude.ai 아티팩트처럼 다른 페이지 안에 끼워진(iframe) 경우: 외부 지도 서버가 차단되어 실사 불가
+let EMBEDDED = false; try { EMBEDDED = window.top !== window.self; } catch (e) { EMBEDDED = true; }
+const EMBED_MSG = '지금은 claude.ai 미리보기 안에서 열려 있어 실사 지도를 쓸 수 없습니다. 미리보기는 보안상 Google 지도 서버 연결을 막습니다. 채팅에 첨부된 jamsil-drone.html 파일을 내려받아 크롬에서 직접 열어 주세요. 여기서는 근사 지도로 비행할 수 있습니다.';
+const REAL = MAPSEL === 'real' && !!KEY && !EMBEDDED;
 if (REAL) {
   world = buildRealWorld(scene, renderer, camera, KEY, (msg) => showMapError(msg));
   world.limit = 12000;
@@ -313,7 +316,8 @@ function saveMap(map, key) {
 }
 $('mapReal').classList.toggle('on', REAL); $('mapProc').classList.toggle('on', !REAL);
 if (KEY) $('gkey').value = KEY;
-$('mapReal').onclick = () => { const k = $('gkey').value.trim(); if (!k) { $('gkey').focus(); $('realstat').textContent = 'API 키를 먼저 붙여넣으세요.'; return; } saveMap('real', k); };
+if (EMBEDDED) { $('realstat').textContent = EMBED_MSG; $('gkey').disabled = true; $('keySave').disabled = true; $('gkey').placeholder = '파일로 열면 키를 입력할 수 있습니다'; }
+$('mapReal').onclick = () => { if (EMBEDDED) { $('realstat').textContent = EMBED_MSG; return; } const k = $('gkey').value.trim(); if (!k) { $('gkey').focus(); $('realstat').textContent = 'API 키를 먼저 붙여넣으세요.'; return; } saveMap('real', k); };
 $('mapProc').onclick = () => { if (REAL) saveMap('proc'); };
 $('keySave').onclick = () => { const k = $('gkey').value.trim(); if (k) saveMap('real', k); };
 $('gkey').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') $('keySave').click(); });
