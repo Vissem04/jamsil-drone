@@ -1,0 +1,32 @@
+// Bundle src/main.js and inline it into dist/index.html
+import { build } from 'esbuild';
+import { readFile, writeFile, mkdir } from 'fs/promises';
+import { fileURLToPath } from 'url';
+import path from 'path';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+try {
+  const result = await build({
+    entryPoints: [path.join(root, 'src/main.js')],
+    bundle: true,
+    format: 'iife',
+    minify: true,
+    target: 'es2020',
+    write: false,
+    legalComments: 'none',
+    logLevel: 'warning',
+  });
+  const code = result.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
+  const html = await readFile(path.join(root, 'src/index.html'), 'utf8');
+  if (!html.includes('<!--APP-->')) throw new Error('src/index.html is missing the <!--APP--> placeholder');
+  // function replacer avoids "$&"-style patterns in code being interpreted
+  const out = html.replace('<!--APP-->', () => `<script>${code}</script>`);
+  await mkdir(path.join(root, 'dist'), { recursive: true });
+  const outPath = path.join(root, 'dist/index.html');
+  await writeFile(outPath, out);
+  console.log(`built ${path.relative(root, outPath)}: ${(Buffer.byteLength(out) / 1024).toFixed(1)} KB`);
+} catch (err) {
+  console.error('BUILD FAILED:', err && err.message ? err.message : err);
+  process.exit(1);
+}

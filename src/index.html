@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>잠실 드론 시뮬레이터</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: 비행 계기판처럼 차분하고 정확하게, 화면은 잠실 하늘이 주인공
+   IDEA: 드론 조종기 화면(OSD) — 3D 장면 위에 얇은 계기 레이어
+   PICTURE: 롯데월드타워·석촌호수·한강을 담은 실시간 3D 장면 전체
+   COLOUR and TYPE: 반투명 숯색 패널, 흰 글자, 신호 주황 하나(체크포인트·경고). IBM Plex Sans KR
+   LAYOUT: 좌하단 비행 계기, 우상단 미니맵, 상단 중앙 미션, 시작 화면은 가운데 한 장 */
+:root{--panel:rgba(14,18,22,.66);--line:rgba(255,255,255,.14);--ink:#f4f6f8;--dim:#a9b3bc;--acc:#ff6a1a;--ok:#4fd18b;--bad:#ff4d4d;color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;overflow:hidden;background:#0d1114;color:var(--ink);font:15px/1.45 "IBM Plex Sans KR",system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;-webkit-user-select:none;user-select:none;touch-action:none}
+canvas#gl{position:fixed;inset:0;width:100%;height:100%;display:block}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+#hud{position:fixed;inset:0;pointer-events:none;display:none}
+#hud.on{display:block}
+#flight{position:fixed;left:16px;bottom:16px;padding:12px 14px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 18px;width:min(380px,calc(100vw - 32px))}
+.k{font-size:12px;color:var(--dim)}
+.v{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.1;white-space:nowrap}
+.v small{font-size:13px;font-weight:400;color:var(--dim);margin-left:2px}
+#batbar{height:5px;border-radius:3px;background:rgba(255,255,255,.15);margin-top:5px;overflow:hidden}
+#batbar i{display:block;height:100%;width:100%;background:var(--ok)}
+#modes{grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:8px}
+.tag{font-size:12px;padding:2px 8px;border-radius:99px;background:rgba(255,255,255,.1);white-space:nowrap}
+.tag.hot{background:var(--acc);color:#1a0d05;font-weight:600}
+#mapwrap{position:fixed;right:16px;top:16px;padding:6px}
+#minimap{display:block;width:190px;height:190px;border-radius:6px}
+#mapwrap.big #minimap{width:min(560px,calc(100vw - 32px));height:min(560px,calc(100vh - 140px))}
+#maplbl{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);padding:4px 2px 0}
+#mission{position:fixed;top:16px;left:50%;transform:translateX(-50%);padding:8px 16px;text-align:center;display:none;max-width:calc(100vw - 260px)}
+#mission.on{display:block}
+#mission b{color:var(--acc)}
+#mtime{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+#keys{position:fixed;right:16px;bottom:16px;padding:10px 12px;font-size:12px;color:var(--dim);line-height:1.7}
+#keys kbd{display:inline-block;min-width:20px;text-align:center;padding:0 5px;border:1px solid var(--line);border-radius:4px;color:var(--ink);font:inherit;font-size:11px}
+#keys.hide{display:none}
+#labels{position:fixed;inset:0;pointer-events:none;overflow:hidden}
+.lbl{position:absolute;transform:translate(-50%,-100%);font-size:12px;padding:2px 8px;border-radius:99px;background:rgba(14,18,22,.6);white-space:nowrap;border:1px solid var(--line)}
+.lbl::after{content:"";position:absolute;left:50%;top:100%;width:1px;height:10px;background:rgba(255,255,255,.5)}
+#target{position:fixed;left:0;top:0;pointer-events:none;display:none;transform:translate(-50%,-50%);text-align:center;color:var(--acc);font-weight:700;font-size:13px;text-shadow:0 1px 3px #000}
+#target .ar{width:0;height:0;border-left:11px solid transparent;border-right:11px solid transparent;border-bottom:20px solid var(--acc);margin:0 auto 2px;filter:drop-shadow(0 1px 2px #000)}
+#toast{position:fixed;left:50%;top:22%;transform:translateX(-50%);padding:10px 18px;font-size:17px;font-weight:600;opacity:0;transition:opacity .3s;pointer-events:none;text-align:center}
+#toast.show{opacity:1}
+.ov{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:16px;background:radial-gradient(ellipse at center,rgba(10,14,18,.35),rgba(10,14,18,.8))}
+.ov.show{display:flex}
+.card{width:min(620px,100%);padding:clamp(20px,4vw,34px);max-height:calc(100vh - 32px);overflow:auto}
+.card h1{font-size:clamp(30px,5vw,46px);line-height:1.05;margin:0 0 8px;text-wrap:balance;letter-spacing:-.01em}
+.card p{margin:0 0 18px;color:var(--dim)}
+.btns{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:20px}
+button{font:inherit;font-weight:600;min-height:44px;padding:0 20px;border-radius:8px;border:1px solid var(--line);background:rgba(255,255,255,.08);color:var(--ink);cursor:pointer}
+button.pri{background:var(--acc);border-color:var(--acc);color:#1a0d05}
+button:hover{filter:brightness(1.12)}
+button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.ctl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 22px;font-size:14px}
+.ctl div{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);padding:4px 0}
+.ctl span:first-child{color:var(--dim)}
+.ctl span:last-child{white-space:nowrap}
+#crash .card{text-align:center;width:min(440px,100%)}
+#crash h2,#done h2{font-size:32px;margin:0 0 6px}
+#crash h2{color:var(--bad)}
+#done h2{color:var(--ok)}
+#crash .btns,#done .btns{justify-content:center;margin:18px 0 0}
+#loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;background:#0d1114;font-size:17px}
+#loading.gone{display:none}
+.stick{position:fixed;bottom:22px;width:150px;height:150px;border-radius:50%;border:2px solid rgba(255,255,255,.3);background:rgba(14,18,22,.3);display:none;touch-action:none;pointer-events:auto}
+.stick i{position:absolute;left:50%;top:50%;width:60px;height:60px;margin:-30px 0 0 -30px;border-radius:50%;background:rgba(255,255,255,.35)}
+.stick b{position:absolute;width:100%;text-align:center;top:-22px;font-size:12px;font-weight:400;color:var(--dim)}
+#stL{left:24px}#stR{right:24px}
+#tbtns{position:fixed;right:16px;top:50%;transform:translateY(-50%);display:none;flex-direction:column;gap:8px;pointer-events:auto}
+body.touch .stick{display:block}
+body.touch #tbtns{display:flex}
+body.touch #keys{display:none}
+body.touch #flight{left:50%;transform:translateX(-50%);bottom:auto;top:auto;bottom:190px;width:min(360px,calc(100vw - 32px));grid-template-columns:repeat(4,minmax(0,1fr));padding:8px 10px}
+body.touch #flight .v{font-size:17px}
+@media(max-width:700px){#minimap{width:130px;height:130px}#mission{max-width:calc(100vw - 180px);left:16px;transform:none}.ctl{grid-template-columns:minmax(0,1fr)}}
+@media(prefers-reduced-motion:reduce){#toast{transition:none}}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="loading"><div>잠실 상공을 만드는 중…</div><div class="k" id="loadmsg">건물·도로·한강 생성</div></div>
+<div id="labels"></div>
+<div id="target"><div class="ar"></div><div id="tdist"></div></div>
+<div id="hud">
+  <div id="flight" class="panel">
+    <div><div class="k">고도</div><div class="v" id="hAlt">0<small>m</small></div></div>
+    <div><div class="k">속도</div><div class="v" id="hSpd">0<small>km/h</small></div></div>
+    <div><div class="k">상승률</div><div class="v" id="hVs">0<small>m/s</small></div></div>
+    <div><div class="k">방위</div><div class="v" id="hHdg">0°</div></div>
+    <div><div class="k">홈 거리</div><div class="v" id="hHome">0<small>m</small></div></div>
+    <div><div class="k">배터리</div><div class="v" id="hBat">100<small>%</small></div><div id="batbar"><i></i></div></div>
+    <div id="modes"><span class="tag" id="tMode">보조 모드</span><span class="tag" id="tSport">일반</span><span class="tag" id="tCam">추적 카메라</span><span class="tag" id="tWind">바람 0 m/s</span></div>
+  </div>
+  <div id="mapwrap" class="panel"><canvas id="minimap" width="380" height="380"></canvas><div id="maplbl"><span>북 ↑</span><span id="mapScale">2 km</span></div></div>
+  <div id="mission" class="panel"><div id="mtime">00:00.0</div><div id="mnext"></div></div>
+  <div id="keys" class="panel">
+    <div><kbd>W</kbd><kbd>S</kbd> 상승·하강 &nbsp;<kbd>A</kbd><kbd>D</kbd> 좌우 회전</div>
+    <div><kbd>↑</kbd><kbd>↓</kbd> 전진·후진 &nbsp;<kbd>←</kbd><kbd>→</kbd> 좌우 이동</div>
+    <div><kbd>Shift</kbd> 스포츠 <kbd>C</kbd> 카메라 <kbd>R</kbd> 리셋 <kbd>H</kbd> 숨기기</div>
+    <div><kbd>F</kbd> 비행모드 <kbd>N</kbd> 낮/밤 <kbd>M</kbd> 지도 <kbd>B</kbd> 소리 <kbd>Esc</kbd> 메뉴</div>
+  </div>
+  <div class="stick" id="stL"><b>상승·회전</b><i></i></div>
+  <div class="stick" id="stR"><b>전진·이동</b><i></i></div>
+  <div id="tbtns"><button id="tbCam">카메라</button><button id="tbSport">스포츠</button><button id="tbReset">리셋</button><button id="tbMenu">메뉴</button></div>
+</div>
+<div id="toast" class="panel"></div>
+<div id="menu" class="ov show">
+  <div class="card panel">
+    <h1>잠실 상공 드론 비행</h1>
+    <p>롯데월드타워 555m, 석촌호수, 한강과 잠실종합운동장 사이를 날아 보세요. 자유 비행으로 둘러보거나, 7개 체크포인트를 통과하고 이착륙장으로 돌아오는 잠실 투어 미션에 도전할 수 있습니다.</p>
+    <div class="btns"><button class="pri" id="btn-free">자유 비행</button><button id="btn-mission">미션: 잠실 투어</button><button id="btn-resume" style="display:none">계속 비행</button></div>
+    <div class="ctl">
+      <div><span>상승 · 하강</span><span>W · S</span></div>
+      <div><span>좌우 회전</span><span>A · D</span></div>
+      <div><span>전진 · 후진</span><span>↑ · ↓</span></div>
+      <div><span>좌우 이동</span><span>← · →</span></div>
+      <div><span>스포츠 모드 (가속)</span><span>Shift</span></div>
+      <div><span>카메라 전환</span><span>C</span></div>
+      <div><span>보조 ↔ 수동 비행</span><span>F</span></div>
+      <div><span>낮 ↔ 밤</span><span>N</span></div>
+      <div><span>홈으로 리셋</span><span>R</span></div>
+      <div><span>게임패드</span><span>모드 2 지원</span></div>
+    </div>
+    <p style="margin:14px 0 0;font-size:13px" id="best"></p>
+  </div>
+</div>
+<div id="crash" class="ov"><div class="card panel"><h2>추락</h2><p id="crashReason"></p><div class="btns"><button class="pri" id="btn-retry">다시 비행 (R)</button><button id="btn-crash-menu">메뉴</button></div></div></div>
+<div id="done" class="ov"><div class="card panel" style="text-align:center;width:min(440px,100%)"><h2>미션 완료</h2><p id="doneText"></p><div class="btns"><button class="pri" id="btn-again">다시 도전</button><button id="btn-free2">자유 비행</button></div></div></div>
+<!--APP-->
+</body>
+</html>

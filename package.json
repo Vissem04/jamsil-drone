@@ -1,0 +1,17 @@
+{
+  "name": "jamsil-drone-sim",
+  "version": "1.0.0",
+  "private": true,
+  "description": "잠실 배경 3D 드론 시뮬레이터 (Three.js)",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && node scripts/e2e.mjs"
+  },
+  "dependencies": {
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
