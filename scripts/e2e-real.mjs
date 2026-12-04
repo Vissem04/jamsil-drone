@@ -54,9 +54,25 @@ function makeGlb() {
 }
 const tileset = {
   asset: { version: '1.0', copyright: 'Mock Jamsil' }, geometricError: 100,
-  root: { transform: enuToEcef(), boundingVolume: { sphere: [0, 0, 0, 3000] }, geometricError: 0, refine: 'REPLACE', content: { uri: '/v1/3dtiles/datasets/mock/files/jamsil.glb?session=mocksession' } },
+  root: { transform: enuToEcef(), boundingVolume: { sphere: [0, 0, 0, 3000] }, geometricError: 500, refine: 'REPLACE', children: [
+    { boundingVolume: { sphere: [0, 0, 0, 3000] }, geometricError: 0, content: { uri: '/v1/3dtiles/datasets/mock/files/jamsil.glb?session=mocksession' } },
+    { boundingVolume: { sphere: [0, 0, 0, 3000] }, geometricError: 0, content: { uri: '/v1/3dtiles/datasets/mock/files/broken.glb?session=mocksession' } },
+  ] },
 };
-const glb = makeGlb();
+const rawGlb = makeGlb();
+// Google 타일처럼 Draco 압축 (내장 디코더 검증용)
+async function dracoGlb(buf) {
+  const req = createRequire('/tmp/claude-0/s/537248631771/scratchpad/gt/package.json');
+  const { NodeIO } = req('@gltf-transform/core');
+  const { KHRDracoMeshCompression } = req('@gltf-transform/extensions');
+  const draco3d = req('draco3dgltf');
+  const io = new NodeIO().registerExtensions([KHRDracoMeshCompression]).registerDependencies({ 'draco3d.encoder': await draco3d.createEncoderModule() });
+  const doc = await io.readBinary(new Uint8Array(buf));
+  doc.createExtension(KHRDracoMeshCompression).setRequired(true).setEncoderOptions({ method: KHRDracoMeshCompression.EncoderMethod.EDGEBREAKER });
+  return Buffer.from(await io.writeBinary(doc));
+}
+const glb = await dracoGlb(rawGlb);
+console.log(`mock glb: raw ${rawGlb.length}B → draco ${glb.length}B, KHR_draco=${glb.includes('KHR_draco_mesh_compression')}`);
 
 const results = [];
 const rec = (name, pass, detail) => { results.push({ name, pass, detail }); console.log(`${pass ? 'PASS' : 'FAIL'}  ${name}  ${detail}`); };
@@ -73,13 +89,22 @@ async function open(mode) {
   const keys = [];
   await page.route('https://tile.googleapis.com/**', (route) => {
     const u = new URL(route.request().url()); keys.push(u.searchParams.get('key'));
-    if (mode === 'bad') return route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: { code: 403, message: 'API key not valid. PERMISSION_DENIED' } }) });
+    const gerr = (reason, message) => route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: { code: 403, message, status: 'PERMISSION_DENIED', details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason }] } }) });
+    if (mode === 'bad') return gerr('API_KEY_INVALID', 'API key not valid. Please pass a valid API key.');
+    if (mode === 'blocked') return gerr('API_KEY_SERVICE_BLOCKED', 'Requests to this API tile.googleapis.com method google.maps.tiles.v1.TileService.GetRoot are blocked.');
+    if (mode === 'referrer') return gerr('API_KEY_HTTP_REFERRER_BLOCKED', 'Requests from referer <empty> are blocked.');
+    if (mode === 'disabled') return gerr('SERVICE_DISABLED', 'Map Tiles API has not been used in project 123 before or it is disabled.');
+    if (mode === 'network') return route.abort('connectionrefused');
+    if (u.pathname.endsWith('broken.glb')) return route.fulfill({ status: 500, body: 'oops' });
     if (u.pathname.endsWith('root.json')) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(tileset) });
     if (u.pathname.endsWith('.glb')) return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: glb });
     return route.fulfill({ status: 404, body: '' });
   });
-  await page.addInitScript(() => { try { if (!sessionStorage.getItem('init')) { sessionStorage.setItem('init', '1'); localStorage.setItem('jamsil-gkey', 'TESTKEY123'); localStorage.setItem('jamsil-map', 'real'); } } catch (e) { /* */ } });
+  // 실제 사용 흐름처럼: 페이지 열기 → 키 저장 → 다시 불러오기
   await page.goto(url);
+  await page.waitForFunction(() => window.__sim && window.__sim.ready, null, { timeout: 60000 });
+  await page.evaluate(() => { localStorage.setItem('jamsil-gkey', 'TESTKEY123'); localStorage.setItem('jamsil-map', 'real'); });
+  await page.reload();
   await page.waitForFunction(() => window.__sim && window.__sim.ready, null, { timeout: 60000 });
   return { ctx, page, errors, keys };
 }
@@ -106,21 +131,33 @@ try {
   await page.screenshot({ path: path.join(OUT, 'real-01-mock.png') });
   const attrib = await page.textContent('#attrib');
   rec('R8. 출처 표기', /Google/.test(attrib), `"${attrib}"`);
-  const realErr = errors.filter((e) => !/draco|gstatic/i.test(e));
+  const ovl = await page.evaluate(() => document.getElementById('maperr').classList.contains('show'));
+  rec('R11. 조각 하나 실패해도 오류 화면 없음 (Draco 조각 정상 표시)', !ovl, `maperr shown=${ovl}`);
+  const realErr = errors.filter((e) => !/broken\.glb|status of 500|Failed to load resource|oops|error code 500/i.test(e));
   rec('R9. 콘솔 오류 없음', realErr.length === 0, realErr.slice(0, 3).join(' | ') || 'none');
   await ctx.close();
 } catch (e) { rec('실사 모드 시나리오', false, String(e).slice(0, 300)); }
 
-try {
-  const { ctx, page } = await open('bad');
-  await page.waitForFunction(() => document.getElementById('maperr').classList.contains('show'), null, { timeout: 20000 });
-  const msg = await page.textContent('#maperrMsg');
-  await page.screenshot({ path: path.join(OUT, 'real-02-badkey.png') });
-  await page.click('#btn-toproc');
-  await page.waitForFunction(() => window.__sim && window.__sim.ready && window.__sim.info().map === 'proc', null, { timeout: 60000 });
-  rec('R10. 잘못된 키 → 안내 후 근사 지도로 전환', true, `msg="${msg.slice(0, 60)}…"`);
-  await ctx.close();
-} catch (e) { rec('R10. 잘못된 키 처리', false, String(e).slice(0, 300)); }
+const cases = [
+  ['bad', '키가 유효하지 않습니다'], ['blocked', 'API 제한사항'], ['referrer', '리퍼러'], ['disabled', '사용 설정되지 않았습니다'], ['network', '연결하지 못했습니다'],
+];
+for (const [mode, expect] of cases) {
+  try {
+    const { ctx, page } = await open(mode);
+    await page.waitForFunction(() => document.getElementById('maperr').classList.contains('show'), null, { timeout: 40000 });
+    const msg = await page.textContent('#maperrMsg');
+    if (mode === 'referrer') await page.screenshot({ path: path.join(OUT, 'real-02-diagnosis.png') });
+    let extra = '';
+    if (mode === 'bad') {
+      await page.click('#btn-toproc');
+      try { await page.waitForFunction(() => window.__sim && window.__sim.ready && window.__sim.info().map === 'proc', null, { timeout: 60000 }); }
+      catch (e) { const st = await page.evaluate(() => ({ map: localStorage.getItem('jamsil-map'), info: window.__sim && window.__sim.info(), err: document.getElementById('maperr').className, t: performance.now() | 0 })); throw new Error('toproc 상태 ' + JSON.stringify(st)); }
+      extra = ' → 근사 지도 전환 OK';
+    }
+    rec(`R10. 진단(${mode})`, msg.includes(expect), `"${msg.replace(/\n/g, ' / ').slice(0, 110)}"${extra}`);
+    await ctx.close();
+  } catch (e) { rec(`R10. 진단(${mode})`, false, String(e).slice(0, 200)); }
+}
 
 await browser.close();
 const failed = results.filter((r) => !r.pass).length;

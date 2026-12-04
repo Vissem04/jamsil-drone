@@ -318,7 +318,7 @@ $('mapProc').onclick = () => { if (REAL) saveMap('proc'); };
 $('keySave').onclick = () => { const k = $('gkey').value.trim(); if (k) saveMap('real', k); };
 $('gkey').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') $('keySave').click(); });
 function showMapError(msg) {
-  $('maperrMsg').textContent = `API 키가 올바른지, Map Tiles API가 사용 설정됐는지 확인하세요. (${String(msg).slice(0, 160)})`;
+  $('maperrMsg').textContent = String(msg).slice(0, 600);
   $('maperr').classList.add('show');
 }
 $('btn-rekey').onclick = () => { $('maperr').classList.remove('show'); paused = true; $('menu').classList.add('show'); $('gkey').focus(); };

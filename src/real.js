@@ -3,6 +3,44 @@ import * as THREE from 'three';
 import { TilesRenderer, WGS84_ELLIPSOID } from '3d-tiles-renderer';
 import { GoogleCloudAuthPlugin, GLTFExtensionsPlugin, TileCompressionPlugin, UnloadTilesPlugin, ReorientationPlugin } from '3d-tiles-renderer/plugins';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
+import dracoWrapper from 'embed:draco-wrapper';
+import dracoWasm from 'embed:draco-wasm';
+
+// 번들에 내장한 디코더를 쓰는 DRACOLoader (외부 CDN 없이 동작)
+class EmbeddedDracoLoader extends DRACOLoader {
+  _loadLibrary(url, type) {
+    if (type === 'arraybuffer') return Promise.resolve(dracoWasm.slice().buffer);
+    return Promise.resolve(dracoWrapper);
+  }
+}
+
+// Google 오류 응답 → 원인 설명
+function explain(status, body) {
+  let reason = '', message = '';
+  try { const j = JSON.parse(body); const e = j.error || j; message = e.message || ''; reason = (e.details || []).map((d) => d.reason).filter(Boolean)[0] || e.status || ''; } catch (e) { message = body.slice(0, 160); }
+  const t = `${reason} ${message}`;
+  let why;
+  if (/API_KEY_INVALID|API key not valid|INVALID_ARGUMENT.*key/i.test(t)) why = '키가 유효하지 않습니다. 복사할 때 앞뒤 글자가 빠졌거나 공백이 섞였는지, 키를 삭제·재발급하지 않았는지 확인하세요.';
+  else if (/BILLING|billing/.test(t)) why = '결제 계정이 이 프로젝트에 연결되지 않았습니다. 결제 메뉴에서 프로젝트에 결제 계정을 연결하세요.';
+  else if (/SERVICE_DISABLED|has not been used|is disabled|not been enabled/i.test(t)) why = 'Map Tiles API가 이 프로젝트에서 사용 설정되지 않았습니다. API 라이브러리에서 "Map Tiles API"를 사용 설정하세요. 방금 켰다면 5~10분 뒤 다시 시도하세요.';
+  else if (/API_KEY_SERVICE_BLOCKED|are blocked|blocked/i.test(t) && !/REFERRER|ANDROID|IOS|IP_ADDRESS/.test(t)) why = '키의 "API 제한사항"에 Map Tiles API가 빠져 있습니다. 키 설정에서 Map Tiles API를 체크하세요.';
+  else if (/REFERRER|referer/i.test(t)) why = '키에 웹사이트(HTTP 리퍼러) 제한이 걸려 있습니다. 파일로 열면 주소 정보가 없어 차단됩니다. "애플리케이션 제한사항"을 "없음"으로 바꾸세요.';
+  else if (/ANDROID|IOS|IP_ADDRESS/i.test(t)) why = '키에 Android 앱·iOS 앱·IP 주소 제한이 걸려 있습니다. "애플리케이션 제한사항"을 "없음"으로 바꾸세요.';
+  else if (status === 429 || /RESOURCE_EXHAUSTED|RATE_LIMIT|quota/i.test(t)) why = '오늘 사용 한도(할당량)를 다 썼습니다. 내일 자동으로 풀리며, 그동안은 근사 지도로 비행할 수 있습니다.';
+  else why = 'Google이 요청을 거절했습니다.';
+  return `${why}\n[HTTP ${status}${reason ? ' · ' + reason : ''}] ${message}`.trim();
+}
+
+async function diagnose(apiKey, fallback) {
+  let r;
+  try { r = await fetch(`https://tile.googleapis.com/v1/3dtiles/root.json?key=${encodeURIComponent(apiKey)}`); }
+  catch (e) {
+    return `Google 서버에 연결하지 못했습니다. 인터넷 연결을 확인하세요. 연결이 정상이라면, 이 브라우저가 내 기기의 파일(file://)에서 외부로 나가는 요청을 막고 있을 수 있습니다 → 이 경우 웹 주소로 여는 방식이 필요합니다.\n[${e.message || e}] ${location.protocol}`;
+  }
+  if (r.ok) return `키와 Map Tiles API 설정은 정상입니다. 지도 조각을 받는 중 문제가 생겼습니다.\n[${fallback}]`;
+  let body = ''; try { body = await r.text(); } catch (e) { /* 무시 */ }
+  return explain(r.status, body);
+}
 
 const D2R = Math.PI / 180;
 export const ORIGIN = { lat: 37.51253, lon: 127.1025 };
@@ -33,7 +71,7 @@ const REAL_LANDMARKS = [
 export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
   const tiles = new TilesRenderer();
   tiles.registerPlugin(new GoogleCloudAuthPlugin({ apiToken: apiKey, autoRefreshToken: true }));
-  const draco = new DRACOLoader().setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+  const draco = new EmbeddedDracoLoader();
   tiles.registerPlugin(new GLTFExtensionsPlugin({ dracoLoader: draco }));
   tiles.registerPlugin(new TileCompressionPlugin());
   tiles.registerPlugin(new UnloadTilesPlugin());
@@ -45,13 +83,20 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
   tiles.setCamera(camera);
   tiles.setResolutionFromRenderer(camera, renderer);
 
-  let rootLoaded = false, failed = false;
-  tiles.addEventListener('load-root-tileset', () => { rootLoaded = true; });
-  tiles.addEventListener('load-error', (e) => {
-    if (failed) return;
-    const msg = String(e?.error?.message || e?.error || '');
-    if (!rootLoaded || /40[0-3]|API|key|denied|PERMISSION/i.test(msg)) { failed = true; onError && onError(msg || '타일을 불러오지 못했습니다'); }
+  let rootLoaded = false, failed = false, models = 0, tileErrors = 0, firstTileError = '';
+  const fail = async (msg) => { if (failed) return; failed = true; const text = await diagnose(apiKey, msg); onError && onError(text); };
+  tiles.addEventListener('load-root-tileset', () => {
+    rootLoaded = true;
+    // 루트는 받았는데 지도 조각이 하나도 안 들어오면 원인 표시
+    setTimeout(() => { if (!models && tileErrors) fail(firstTileError); }, 25000);
   });
+  tiles.addEventListener('load-model', () => { models++; });
+  tiles.addEventListener('load-error', (e) => {
+    const msg = String(e?.error?.message || e?.error || '알 수 없는 오류');
+    if (!rootLoaded) { fail(msg); return; }
+    tileErrors++; if (!firstTileError) firstTileError = msg; // 조각 하나의 일시적 실패는 무시
+  });
+  setTimeout(() => { if (!rootLoaded) fail('30초 안에 응답이 없습니다'); }, 30000);
 
   const v = new THREE.Vector3();
   function toLocal(lat, lon) {
