@@ -85,7 +85,7 @@ if (REAL) {
 const HOME = REAL ? world.home : PHOME;
 const LANDMARKS = REAL ? world.landmarks : PLM;
 applySky();
-if (REAL) scene.fog.density = 0.00003;
+if (REAL) { scene.fog.density = 0.00007; camera.far = 15000; camera.updateProjectionMatrix(); } // 실사: 먼 지형이 메모리를 차지하지 않도록 시야 15km
 
 // ───────── 드론 모델 ─────────
 function buildDroneMesh() {
@@ -510,11 +510,19 @@ function sweep(prev) {
   if (!was && drone.crashed) onCrash();
 }
 let realT = 0;
+function tileStat() {
+  const s = world.stats();
+  const full = s.mb > s.capMb * 0.97;
+  $('tTiles').textContent = `지형 ${s.mb.toFixed(s.mb < 10 ? 1 : 0)}MB${s.downloading ? ` · 받는 중 ${s.downloading}` : ''}${s.tileErrors ? ` · 오류 ${s.tileErrors}` : ''}${full ? ' · 메모리 가득' : ''}`;
+  $('tTiles').classList.toggle('hot', !!s.tileErrors || full);
+  $('tTiles').title = s.firstTileError || '';
+}
 function realFrame(dt) {
   if (!REAL) return;
   world.update(camera);
   realT += dt; if (realT < 0.5) return; realT = 0;
   if (world.ready) { placeRings(); RINGS.forEach((r) => world.fixRing(r)); }
+  $('tTiles').style.display = ''; tileStat();
   $('attrib').textContent = world.attributions() ? `지도 데이터: Google · ${world.attributions()}` : 'Google';
   const pr = Math.round((world.progress || 0) * 100);
   $('realstat').textContent = world.failed ? '실사 지형을 불러오지 못했습니다' : world.ready ? `실사 지형 로딩 ${pr}%` : `실사 지형 불러오는 중… ${pr}%`;

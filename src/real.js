@@ -76,7 +76,14 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
   tiles.registerPlugin(new TileCompressionPlugin());
   tiles.registerPlugin(new UnloadTilesPlugin());
   tiles.registerPlugin(new ReorientationPlugin({ lat: ORIGIN.lat * D2R, lon: ORIGIN.lon * D2R, height: 0, recenter: true }));
-  tiles.errorTarget = 10;
+  // 상세도: Google 권장(20)보다 조금 높게. 너무 낮추면 메모리가 차서 가까운 건물을 못 받음
+  tiles.errorTarget = 16;
+  // 메모리 한도: 꽉 차면 새 조각을 거절하므로 기기별로 넉넉하게
+  const touch = matchMedia('(pointer: coarse)').matches;
+  const GB = 1024 ** 3;
+  tiles.lruCache.maxBytesSize = (touch ? 0.6 : 1.0) * GB;
+  tiles.lruCache.minBytesSize = (touch ? 0.45 : 0.8) * GB;
+  tiles.lruCache.maxSize = 12000; tiles.lruCache.minSize = 9000;
   // 플러그인 좌표계(서=+X, 북=+Z)를 시뮬레이터 좌표계(동=+X, 북=-Z)로 180° 회전
   const holder = new THREE.Group(); holder.rotation.y = Math.PI;
   holder.add(tiles.group); scene.add(holder);
@@ -151,6 +158,10 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
     get ready() { return calibrated; },
     get failed() { return failed; },
     get progress() { return tiles.loadProgress; },
+    stats() {
+      const st = tiles.stats || {};
+      return { mb: (tiles.lruCache.cachedBytes || 0) / 1048576, capMb: tiles.lruCache.maxBytesSize / 1048576, models, tileErrors, firstTileError, refused: st.refused || 0, downloading: (st.downloading || 0) + (st.queued || 0) };
+    },
     update(cam) {
       cam.updateMatrixWorld();
       tiles.setCamera(cam); tiles.setResolutionFromRenderer(cam, renderer);

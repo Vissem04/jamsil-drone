@@ -18,7 +18,7 @@ function enuToEcef() {
   const X = (N + H) * cp * cl, Y = (N + H) * cp * sl, Z = (N * (1 - e2) + H) * sp;
   return [-sl, cl, 0, 0, -sp * cl, -sp * sl, cp, 0, cp * cl, cp * sl, sp, 0, X, Y, Z, 1];
 }
-function makeGlb() {
+function makeGlb(withBoxes = true) {
   const pos = [], idx = [];
   const quad = (a, b, c, d) => { const o = pos.length / 3; pos.push(...a, ...b, ...c, ...d); idx.push(o, o + 1, o + 2, o, o + 2, o + 3); };
   // glTF 좌표: x=동, y=위, z=남
@@ -31,8 +31,7 @@ function makeGlb() {
     quad([x0, 0, z0], [x0, 0, z1], [x0, h, z1], [x0, h, z0]);
     quad([x0, h, z1], [x1, h, z1], [x1, h, z0], [x0, h, z0]);
   };
-  box(300, 0, 50, 200);
-  box(0, 300, 40, 100);
+  if (withBoxes) { box(300, 0, 50, 200); box(0, 300, 40, 100); }
   const pb = Buffer.from(new Float32Array(pos).buffer), ib = Buffer.from(new Uint16Array(idx).buffer);
   const ipad = Buffer.alloc((4 - (ib.length % 4)) % 4);
   const bin = Buffer.concat([pb, ib, ipad]);
@@ -55,8 +54,15 @@ function makeGlb() {
 const tileset = {
   asset: { version: '1.0', copyright: 'Mock Jamsil' }, geometricError: 100,
   root: { transform: enuToEcef(), boundingVolume: { sphere: [0, 0, 0, 3000] }, geometricError: 500, refine: 'REPLACE', children: [
-    { boundingVolume: { sphere: [0, 0, 0, 3000] }, geometricError: 0, content: { uri: '/v1/3dtiles/datasets/mock/files/jamsil.glb?session=mocksession' } },
+    { boundingVolume: { sphere: [0, 0, 0, 3000] }, geometricError: 300, content: { uri: '/v1/3dtiles/datasets/mock/files/sub.json?session=mocksession' } },
     { boundingVolume: { sphere: [0, 0, 0, 3000] }, geometricError: 0, content: { uri: '/v1/3dtiles/datasets/mock/files/broken.glb?session=mocksession' } },
+  ] },
+};
+// Google처럼 외부 타일셋(json)을 거쳐 거친 평면 → 상세(건물) 순으로 세분화
+const subTileset = {
+  asset: { version: '1.0', copyright: 'Mock Jamsil' }, geometricError: 300,
+  root: { boundingVolume: { sphere: [0, 0, 0, 3000] }, geometricError: 60, refine: 'REPLACE', content: { uri: 'coarse.glb?session=mocksession' }, children: [
+    { boundingVolume: { sphere: [0, 0, 0, 1500] }, geometricError: 0, content: { uri: 'jamsil.glb?session=mocksession' } },
   ] },
 };
 const rawGlb = makeGlb();
@@ -72,6 +78,7 @@ async function dracoGlb(buf) {
   return Buffer.from(await io.writeBinary(doc));
 }
 const glb = await dracoGlb(rawGlb);
+const coarseGlb = await dracoGlb(makeGlb(false));
 console.log(`mock glb: raw ${rawGlb.length}B → draco ${glb.length}B, KHR_draco=${glb.includes('KHR_draco_mesh_compression')}`);
 
 const results = [];
@@ -97,7 +104,9 @@ async function open(mode) {
     if (mode === 'network') return route.abort('connectionrefused');
     if (u.pathname.endsWith('broken.glb')) return route.fulfill({ status: 500, body: 'oops' });
     if (u.pathname.endsWith('root.json')) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(tileset) });
-    if (u.pathname.endsWith('.glb')) return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: glb });
+    if (u.pathname.endsWith('sub.json')) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(subTileset) });
+    if (u.pathname.endsWith('coarse.glb')) return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: coarseGlb });
+    if (u.pathname.endsWith('jamsil.glb')) return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: glb });
     return route.fulfill({ status: 404, body: '' });
   });
   // 실제 사용 흐름처럼: 페이지 열기 → 키 저장 → 다시 불러오기
@@ -115,6 +124,10 @@ try {
   const r = await page.evaluate(() => window.__sim.real());
   rec('R1. 실사 모드 진입·지면 보정', r.map === 'real' && Math.abs(r.homeFloor) < 0.5, `map=${r.map} homeFloor=${r.homeFloor.toFixed(2)} home=(${r.home.x.toFixed(0)},${r.home.z.toFixed(0)})`);
   rec('R2. API 키 전달', keys.length > 0 && keys.every((k) => k === 'TESTKEY123'), `requests=${keys.length}`);
+  // 거친 평면 단계에서 건물 단계까지 세분화되는지 (실제 Google 데이터 구조와 동일)
+  const t0 = Date.now();
+  const refined = await page.waitForFunction(() => window.__sim.floor(300, 0) > 150, null, { timeout: 40000 }).then(() => true).catch(() => false);
+  rec('R12. 3단계 세분화: 평면 → 건물', refined, `상세 단계 도달 ${refined ? ((Date.now() - t0) / 1000).toFixed(1) + 's' : '실패(평면에 머묾)'}`);
   const o = await page.evaluate(() => ({ east: window.__sim.floor(300, 0), north: window.__sim.floor(0, -300), south: window.__sim.floor(0, 300) }));
   rec('R3. 방향: 동쪽 상자 x=+300 / 북쪽 상자 z=-300', Math.abs(o.east - 200) < 1.5 && Math.abs(o.north - 100) < 1.5 && Math.abs(o.south) < 1.5, `동쪽(300,0) 높이=${o.east.toFixed(1)}(기대 200) 북쪽(0,-300) 높이=${o.north.toFixed(1)}(기대 100) 남쪽=${o.south.toFixed(1)}(기대 0)`);
   await page.click('#btn-free');
@@ -129,6 +142,8 @@ try {
   await page.evaluate(() => { const s = window.__sim; s.setInput(null); s.reset(); s.teleport(120, 60, 260, 0.6); s.render(); });
   await page.waitForTimeout(1500);
   await page.screenshot({ path: path.join(OUT, 'real-01-mock.png') });
+  const tag = await page.textContent('#tTiles');
+  rec('R13. 지형 상태 표시 (일부러 깨뜨린 조각 1개 = 오류 1)', /지형 [\d.]+MB/.test(tag) && /오류 1/.test(tag) && !/가득/.test(tag), `"${tag}"`);
   const attrib = await page.textContent('#attrib');
   rec('R8. 출처 표기', /Google/.test(attrib), `"${attrib}"`);
   const ovl = await page.evaluate(() => document.getElementById('maperr').classList.contains('show'));
