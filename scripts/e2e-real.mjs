@@ -87,6 +87,17 @@ const rec = (name, pass, detail) => { results.push({ name, pass, detail }); cons
 const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
 const url = 'file://' + path.join(ROOT, 'dist/index.html');
 
+// 가짜 OpenStreetMap 건물: 서쪽 사각 건물(높이 60), 북서쪽 10층(33m), 남서쪽 외곽선+부분(80m)
+const toLL = (x, z) => ({ lat: 37.51253 - z / 111000, lon: 127.1025 + x / 88310 });
+const sq = (x, z, s) => [[x - s, z - s], [x + s, z - s], [x + s, z + s], [x - s, z + s], [x - s, z - s]].map(([a, b]) => toLL(a, b));
+const osmMock = { elements: [
+  { type: 'way', id: 1, tags: { building: 'yes', height: '60' }, geometry: sq(-300, 0, 20) },
+  { type: 'way', id: 2, tags: { building: 'apartments', 'building:levels': '10' }, geometry: sq(-300, -150, 15) },
+  { type: 'way', id: 3, tags: { building: 'yes', height: '20' }, geometry: sq(-150, 150, 30) },
+  { type: 'way', id: 4, tags: { 'building:part': 'yes', height: '80' }, geometry: sq(-150, 150, 10) },
+] };
+let osmHits = 0;
+
 async function open(mode) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await ctx.newPage();
@@ -109,6 +120,7 @@ async function open(mode) {
     if (u.pathname.endsWith('jamsil.glb')) return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: glb });
     return route.fulfill({ status: 404, body: '' });
   });
+  await page.route('**/api/interpreter', (route) => { osmHits++; return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify(osmMock) }); });
   // 실제 사용 흐름처럼: 페이지 열기 → 키 저장 → 다시 불러오기
   await page.goto(url);
   await page.waitForFunction(() => window.__sim && window.__sim.ready, null, { timeout: 60000 });
@@ -144,8 +156,19 @@ try {
   await page.screenshot({ path: path.join(OUT, 'real-01-mock.png') });
   const tag = await page.textContent('#tTiles');
   rec('R13. 지형 상태 표시 (일부러 깨뜨린 조각 1개 = 오류 1)', /지형 [\d.]+MB/.test(tag) && /오류 1/.test(tag) && !/가득/.test(tag), `"${tag}"`);
+  await page.waitForFunction(() => window.__sim.real().osm && window.__sim.real().osm.state !== 'loading', null, { timeout: 30000 }).catch(() => {});
+  const ob = await page.evaluate(() => { const s = window.__sim; return { osm: s.real().osm, w: s.floor(-300, 0), nw: s.floor(-300, -150), part: s.floor(-150, 150), outline: s.floor(-170, 170), tower: s.floor(0, 0) }; });
+  rec('R14. OSM 건물: 높이·층수·부분 건물·롯데타워', ob.osm.state === 'done' && ob.osm.count === 3 && Math.abs(ob.w - 60) < 1 && Math.abs(ob.nw - 33) < 1 && Math.abs(ob.part - 80) < 1 && Math.abs(ob.outline) < 1 && ob.tower > 500,
+    `state=${ob.osm.state} n=${ob.osm.count} 서쪽=${ob.w.toFixed(1)}(60) 10층=${ob.nw.toFixed(1)}(33) 부분=${ob.part.toFixed(1)}(80) 외곽선만=${ob.outline.toFixed(1)}(0) 타워=${ob.tower.toFixed(0)}(>500) 요청=${osmHits}`);
+  const oc = await page.evaluate(() => { const s = window.__sim; s.reset(); s.teleport(-200, 30, 0, Math.PI / 2); s.setInput({ pitch: 1, sport: true }); return s.advance(10); });
+  rec('R15. OSM 건물 측면 충돌', oc.crashed && oc.x > -281, `crashed=${oc.crashed} reason="${oc.crashReason}" x=${oc.x.toFixed(1)}`);
+  const ol = await page.evaluate(() => { const s = window.__sim; s.reset(); s.setInput(null); s.teleport(-300, 90, 0, 0); s.setInput({ throttle: -0.3 }); return s.advance(30); });
+  rec('R16. OSM 건물 옥상 착륙', ol.landed && !ol.crashed && Math.abs(ol.y - 60.2) < 1, `landed=${ol.landed} y=${ol.y.toFixed(2)}`);
+  await page.evaluate(() => { const s = window.__sim; s.setInput(null); s.reset(); s.teleport(60, 60, 330, 0.55); s.render(); });
+  await page.waitForTimeout(1200);
+  await page.screenshot({ path: path.join(OUT, 'real-02-osm.png') });
   const attrib = await page.textContent('#attrib');
-  rec('R8. 출처 표기', /Google/.test(attrib), `"${attrib}"`);
+  rec('R8. 출처 표기', /Google/.test(attrib) && /OpenStreetMap/.test(attrib), `"${attrib}"`);
   const ovl = await page.evaluate(() => document.getElementById('maperr').classList.contains('show'));
   rec('R11. 조각 하나 실패해도 오류 화면 없음 (Draco 조각 정상 표시)', !ovl, `maperr shown=${ovl}`);
   const realErr = errors.filter((e) => !/broken\.glb|status of 500|Failed to load resource|oops|error code 500/i.test(e));

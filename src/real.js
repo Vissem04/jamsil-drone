@@ -5,6 +5,7 @@ import { GoogleCloudAuthPlugin, GLTFExtensionsPlugin, TileCompressionPlugin, Unl
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import dracoWrapper from 'embed:draco-wrapper';
 import dracoWasm from 'embed:draco-wasm';
+import { fetchBuildings, buildBuildings, OSM_BBOX } from './osm.js';
 
 // 번들에 내장한 디코더를 쓰는 DRACOLoader (외부 CDN 없이 동작)
 class EmbeddedDracoLoader extends DRACOLoader {
@@ -115,10 +116,12 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
 
   const ray = new THREE.Raycaster(); ray.firstHitOnly = true;
   const down = new THREE.Vector3(0, -1, 0), o = new THREE.Vector3(), d = new THREE.Vector3();
-  function cast(ox, oy, oz, dx, dy, dz, far) {
+  const bgroup = new THREE.Group(); bgroup.name = 'osm'; scene.add(bgroup);
+  const targets = [tiles.group, bgroup];
+  function cast(ox, oy, oz, dx, dy, dz, far, terrainOnly = false) {
     if (!rootLoaded) return null;
     ray.set(o.set(ox, oy, oz), d.set(dx, dy, dz).normalize()); ray.far = far;
-    return ray.intersectObject(tiles.group, true)[0] || null;
+    return (terrainOnly ? ray.intersectObject(tiles.group, true) : ray.intersectObjects(targets, true))[0] || null;
   }
   function surfaceY(x, z, fromY = 2500) { const h = cast(x, fromY, z, 0, -1, 0, fromY + 500); return h ? h.point.y : null; }
 
@@ -152,6 +155,34 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
     r.fixed = true;
   }
 
+  // ── OpenStreetMap 건물 (Google 타일에 한국 건물 입체가 없어서 보완) ──
+  const osm = { state: 'loading', count: 0, error: '', data: null };
+  fetchBuildings(OSM_BBOX).then((j) => { osm.data = j; }).catch((e) => { osm.state = 'error'; osm.error = String(e.message || e); console.warn('OSM 건물:', osm.error); });
+  function buildOsm() {
+    holder.updateMatrixWorld(true);
+    const M = tiles.group.matrixWorld.clone(), p = new THREE.Vector3();
+    const toXZ = (lat, lon) => { WGS84_ELLIPSOID.getCartographicToPosition(lat * D2R, lon * D2R, 0, p); p.applyMatrix4(M); return [p.x, p.z]; };
+    const G = 160, gcache = new Map();
+    const node = (i, j) => { const k = i + ',' + j; if (!gcache.has(k)) { const h = cast(i * G, 2500, j * G, 0, -1, 0, 3500, true); gcache.set(k, h ? h.point.y : 0); } return gcache.get(k); };
+    const groundAt = (x, z) => {
+      const fx = x / G, fz = z / G, i = Math.floor(fx), j = Math.floor(fz), tx = fx - i, tz = fz - j;
+      return (node(i, j) * (1 - tx) + node(i + 1, j) * tx) * (1 - tz) + (node(i, j + 1) * (1 - tx) + node(i + 1, j + 1) * tx) * tz;
+    };
+    const skip = (x, z) => Math.hypot(x - home.x, z - home.z) < 18;
+    skip.inside = (poly) => { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, zi] = poly[i], [xj, zj] = poly[j]; if ((zi > home.z) !== (zj > home.z) && home.x < ((xj - xi) * (home.z - zi)) / (zj - zi) + xi) c = !c; } return c; };
+    const t0 = performance.now();
+    const res = buildBuildings(osm.data, toXZ, groundAt, skip);
+    bgroup.add(res.group);
+    // 롯데월드타워가 데이터에 없거나 낮게 들어 있으면 직접 세움
+    const [tx, tz] = toXZ(37.51253, 127.10250);
+    if (!(res.tallest.h > 400 && Math.hypot(res.tallest.x - tx, res.tallest.z - tz) < 150)) bgroup.add(lotteTower(tx, groundAt(tx, tz), tz));
+    bgroup.updateMatrixWorld(true);
+    osm.count = res.count; osm.state = 'done'; osm.data = null;
+    for (const r of rings) r.fixed = false; // 링을 새 옥상 위로 다시 맞춤
+    fcache = { x: 1e9, z: 1e9, y: 1e9, v: 0 };
+    console.info(`OSM 건물 ${res.count}개, ${(performance.now() - t0).toFixed(0)}ms`);
+  }
+
   let fcache = { x: 1e9, z: 1e9, y: 1e9, v: 0 };
   return {
     kind: 'real', tiles, home, rings, landmarks,
@@ -167,7 +198,9 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
       tiles.setCamera(cam); tiles.setResolutionFromRenderer(cam, renderer);
       tiles.update();
       if (!calibrated) calibrate();
+      else if (osm.data && osm.state === 'loading') { try { buildOsm(); } catch (e) { osm.state = 'error'; osm.error = String(e.message || e); osm.data = null; console.warn('OSM 건물 생성 실패:', e); } }
     },
+    get osm() { return { state: osm.state, count: osm.count, error: osm.error }; },
     fixRing,
     floorAt(x, z, y) {
       if (Math.abs(x - fcache.x) < 0.4 && Math.abs(z - fcache.z) < 0.4 && Math.abs(y - fcache.y) < 0.4) return fcache.v;
@@ -196,9 +229,51 @@ export function buildRealWorld(scene, renderer, camera, apiKey, onError) {
       const vn = s.vx * n.x + s.vy * n.y + s.vz * n.z;
       if (vn < 0) { s.vx -= vn * n.x; s.vy -= vn * n.y; s.vz -= vn * n.z; }
     },
-    attributions() { return tiles.getAttributions().filter((a) => a.type === 'string').map((a) => a.value).join(' · '); },
+    attributions() { const g = tiles.getAttributions().filter((a) => a.type === 'string').map((a) => a.value).join(' · '); return [g, osm.state === 'done' ? '건물 © OpenStreetMap 기여자' : ''].filter(Boolean).join(' · '); },
     animate() {},
     setNight() {},
     resize() { tiles.setResolutionFromRenderer(camera, renderer); },
   };
+}
+
+// 롯데월드타워 (555m, 아래가 넓고 위로 갈수록 가늘어지는 둥근 사각 단면)
+function lotteTower(x, g, z) {
+  const grp = new THREE.Group();
+  const H = 555, rings = 40, seg = 32, pos = [], nor = [];
+  const prof = (t) => 1 - 0.78 * Math.pow(t, 1.35);
+  const pt = (t, k) => {
+    const a = (k / seg) * Math.PI * 2 + Math.PI / 4, r = 34 * prof(t);
+    const c = Math.cos(a), s = Math.sin(a), e = 0.35; // 둥근 사각형
+    const sx = Math.sign(c) * Math.pow(Math.abs(c), e), sz = Math.sign(s) * Math.pow(Math.abs(s), e);
+    return [x + sx * r, g - 3 + t * (H + 3), z + sz * r];
+  };
+  for (let i = 0; i < rings; i++) {
+    const t0 = i / rings, t1 = (i + 1) / rings;
+    for (let k = 0; k < seg; k++) {
+      const a = pt(t0, k), b = pt(t0, k + 1), c = pt(t1, k + 1), d = pt(t1, k);
+      pos.push(...a, ...c, ...b, ...a, ...d, ...c);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  // 바깥쪽 법선 확인 (아니면 뒤집기)
+  const n = geo.getAttribute('normal'), p0 = geo.getAttribute('position');
+  if ((p0.getX(0) - x) * n.getX(0) + (p0.getZ(0) - z) * n.getZ(0) < 0) {
+    for (let i = 0; i < pos.length; i += 9) for (let j = 0; j < 3; j++) { const t = pos[i + 3 + j]; pos[i + 3 + j] = pos[i + 6 + j]; pos[i + 6 + j] = t; }
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.computeVertexNormals();
+  }
+  // 꼭대기 뚜껑 (위에서 보이는 앞면)
+  const top = H + g - 3 + 3, cap = [];
+  for (let k = 0; k < seg; k++) {
+    const a = pt(1, k), b = pt(1, k + 1);
+    const cr = (a[0] - x) * (b[2] - z) - (a[2] - z) * (b[0] - x);
+    if (cr < 0) cap.push(x, top, z, ...a, ...b); else cap.push(x, top, z, ...b, ...a);
+  }
+  const all = [...geo.getAttribute('position').array, ...cap];
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(all, 3)); geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+  grp.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: 0xb9c6d2, emissive: 0x1c2630 })));
+  grp.name = 'lotte-tower';
+  return grp;
 }
