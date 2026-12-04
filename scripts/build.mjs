@@ -12,6 +12,8 @@ try {
     bundle: true,
     format: 'iife',
     minify: true,
+    // three.js DRACOLoader 등이 쓰는 import.meta.url을 같은 버전 CDN 경로로 고정 (단일 HTML 번들용)
+    define: { 'import.meta.url': JSON.stringify('https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/loaders/DRACOLoader.js') },
     target: 'es2020',
     write: false,
     legalComments: 'none',

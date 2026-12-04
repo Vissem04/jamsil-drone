@@ -1,0 +1,128 @@
+// 실사 모드 검증: Google 타일 서버 주소를 가짜 3D 타일(실제 잠실 좌표)로 가로채서
+// 좌표 방향·지면 보정·광선 충돌·옥상 착륙·오류 처리를 확인한다.
+import { createRequire } from 'module';
+import fs from 'fs';
+import path from 'path';
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
+
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const OUT = path.join(ROOT, 'test-output');
+fs.mkdirSync(OUT, { recursive: true });
+
+// ── 가짜 타일셋: 지면 4km + 상자 A(동쪽 300m, 높이 200m) + 상자 B(북쪽 300m, 높이 100m)
+const LAT = 37.51253 * Math.PI / 180, LON = 127.1025 * Math.PI / 180, H = 40;
+function enuToEcef() {
+  const a = 6378137, e2 = 6.69437999014e-3, sp = Math.sin(LAT), cp = Math.cos(LAT), sl = Math.sin(LON), cl = Math.cos(LON);
+  const N = a / Math.sqrt(1 - e2 * sp * sp);
+  const X = (N + H) * cp * cl, Y = (N + H) * cp * sl, Z = (N * (1 - e2) + H) * sp;
+  return [-sl, cl, 0, 0, -sp * cl, -sp * sl, cp, 0, cp * cl, cp * sl, sp, 0, X, Y, Z, 1];
+}
+function makeGlb() {
+  const pos = [], idx = [];
+  const quad = (a, b, c, d) => { const o = pos.length / 3; pos.push(...a, ...b, ...c, ...d); idx.push(o, o + 1, o + 2, o, o + 2, o + 3); };
+  // glTF 좌표: x=동, y=위, z=남
+  quad([-2000, 0, 2000], [2000, 0, 2000], [2000, 0, -2000], [-2000, 0, -2000]);
+  const box = (e, n, s, h) => {
+    const x0 = e - s / 2, x1 = e + s / 2, z0 = -n - s / 2, z1 = -n + s / 2;
+    quad([x0, 0, z1], [x1, 0, z1], [x1, h, z1], [x0, h, z1]);
+    quad([x1, 0, z0], [x0, 0, z0], [x0, h, z0], [x1, h, z0]);
+    quad([x1, 0, z1], [x1, 0, z0], [x1, h, z0], [x1, h, z1]);
+    quad([x0, 0, z0], [x0, 0, z1], [x0, h, z1], [x0, h, z0]);
+    quad([x0, h, z1], [x1, h, z1], [x1, h, z0], [x0, h, z0]);
+  };
+  box(300, 0, 50, 200);
+  box(0, 300, 40, 100);
+  const pb = Buffer.from(new Float32Array(pos).buffer), ib = Buffer.from(new Uint16Array(idx).buffer);
+  const ipad = Buffer.alloc((4 - (ib.length % 4)) % 4);
+  const bin = Buffer.concat([pb, ib, ipad]);
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < pos.length; i += 3) for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], pos[i + k]); max[k] = Math.max(max[k], pos[i + k]); }
+  const json = {
+    asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0 }] }],
+    materials: [{ pbrMetallicRoughness: { baseColorFactor: [0.6, 0.7, 0.6, 1], metallicFactor: 0 } }],
+    buffers: [{ byteLength: bin.length }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: pb.length, target: 34962 }, { buffer: 0, byteOffset: pb.length, byteLength: ib.length, target: 34963 }],
+    accessors: [{ bufferView: 0, componentType: 5126, count: pos.length / 3, type: 'VEC3', min, max }, { bufferView: 1, componentType: 5123, count: idx.length, type: 'SCALAR' }],
+  };
+  let js = Buffer.from(JSON.stringify(json)); js = Buffer.concat([js, Buffer.alloc((4 - (js.length % 4)) % 4, 0x20)]);
+  const header = Buffer.alloc(12); header.writeUInt32LE(0x46546c67, 0); header.writeUInt32LE(2, 4); header.writeUInt32LE(12 + 8 + js.length + 8 + bin.length, 8);
+  const c0 = Buffer.alloc(8); c0.writeUInt32LE(js.length, 0); c0.writeUInt32LE(0x4e4f534a, 4);
+  const c1 = Buffer.alloc(8); c1.writeUInt32LE(bin.length, 0); c1.writeUInt32LE(0x004e4942, 4);
+  return Buffer.concat([header, c0, js, c1, bin]);
+}
+const tileset = {
+  asset: { version: '1.0', copyright: 'Mock Jamsil' }, geometricError: 100,
+  root: { transform: enuToEcef(), boundingVolume: { sphere: [0, 0, 0, 3000] }, geometricError: 0, refine: 'REPLACE', content: { uri: '/v1/3dtiles/datasets/mock/files/jamsil.glb?session=mocksession' } },
+};
+const glb = makeGlb();
+
+const results = [];
+const rec = (name, pass, detail) => { results.push({ name, pass, detail }); console.log(`${pass ? 'PASS' : 'FAIL'}  ${name}  ${detail}`); };
+
+const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+const url = 'file://' + path.join(ROOT, 'dist/index.html');
+
+async function open(mode) {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  const keys = [];
+  await page.route('https://tile.googleapis.com/**', (route) => {
+    const u = new URL(route.request().url()); keys.push(u.searchParams.get('key'));
+    if (mode === 'bad') return route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: { code: 403, message: 'API key not valid. PERMISSION_DENIED' } }) });
+    if (u.pathname.endsWith('root.json')) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(tileset) });
+    if (u.pathname.endsWith('.glb')) return route.fulfill({ status: 200, contentType: 'model/gltf-binary', body: glb });
+    return route.fulfill({ status: 404, body: '' });
+  });
+  await page.addInitScript(() => { try { if (!sessionStorage.getItem('init')) { sessionStorage.setItem('init', '1'); localStorage.setItem('jamsil-gkey', 'TESTKEY123'); localStorage.setItem('jamsil-map', 'real'); } } catch (e) { /* */ } });
+  await page.goto(url);
+  await page.waitForFunction(() => window.__sim && window.__sim.ready, null, { timeout: 60000 });
+  return { ctx, page, errors, keys };
+}
+
+try {
+  const { ctx, page, errors, keys } = await open('good');
+  await page.waitForFunction(() => window.__sim.real().ready, null, { timeout: 60000 });
+  const r = await page.evaluate(() => window.__sim.real());
+  rec('R1. 실사 모드 진입·지면 보정', r.map === 'real' && Math.abs(r.homeFloor) < 0.5, `map=${r.map} homeFloor=${r.homeFloor.toFixed(2)} home=(${r.home.x.toFixed(0)},${r.home.z.toFixed(0)})`);
+  rec('R2. API 키 전달', keys.length > 0 && keys.every((k) => k === 'TESTKEY123'), `requests=${keys.length}`);
+  const o = await page.evaluate(() => ({ east: window.__sim.floor(300, 0), north: window.__sim.floor(0, -300), south: window.__sim.floor(0, 300) }));
+  rec('R3. 방향: 동쪽 상자 x=+300 / 북쪽 상자 z=-300', Math.abs(o.east - 200) < 1.5 && Math.abs(o.north - 100) < 1.5 && Math.abs(o.south) < 1.5, `동쪽(300,0) 높이=${o.east.toFixed(1)}(기대 200) 북쪽(0,-300) 높이=${o.north.toFixed(1)}(기대 100) 남쪽=${o.south.toFixed(1)}(기대 0)`);
+  await page.click('#btn-free');
+  const t = await page.evaluate(() => { const s = window.__sim; s.reset(); s.setInput({ throttle: 1 }); const a = s.advance(4); s.setInput({ throttle: 0 }); const b = s.advance(2); return { a, b }; });
+  rec('R4. 실사 지면에서 이륙·고도 유지', t.a.y > 15 && Math.abs(t.b.vy) < 1.5 && !t.b.crashed, `y@4s=${t.a.y.toFixed(1)} vy=${t.b.vy.toFixed(2)}`);
+  const c = await page.evaluate(() => { const s = window.__sim; s.reset(); s.teleport(200, 80, 0, -Math.PI / 2); s.setInput({ pitch: 1, sport: true }); return s.advance(10); });
+  rec('R5. 실사 건물 측면 충돌', c.crashed && c.crashReason.includes('충돌') && c.x < 276, `crashed=${c.crashed} reason="${c.crashReason}" x=${c.x.toFixed(1)}`);
+  const l = await page.evaluate(() => { const s = window.__sim; s.reset(); s.teleport(300, 230, 0, 0); s.setInput({ throttle: -0.3 }); return s.advance(30); });
+  rec('R6. 실사 옥상 착륙', l.landed && !l.crashed && Math.abs(l.y - 200.2) < 1, `landed=${l.landed} y=${l.y.toFixed(2)}`);
+  const g = await page.evaluate(() => { const s = window.__sim; s.reset(); s.teleport(-200, 60, 200, 0); s.setInput({ throttle: -1, sport: true }); return s.advance(12); });
+  rec('R7. 실사 지면 낙하 충돌', g.crashed && g.y < 2, `crashed=${g.crashed} reason="${g.crashReason}" y=${g.y.toFixed(2)}`);
+  await page.evaluate(() => { const s = window.__sim; s.setInput(null); s.reset(); s.teleport(120, 60, 260, 0.6); s.render(); });
+  await page.waitForTimeout(1500);
+  await page.screenshot({ path: path.join(OUT, 'real-01-mock.png') });
+  const attrib = await page.textContent('#attrib');
+  rec('R8. 출처 표기', /Google/.test(attrib), `"${attrib}"`);
+  const realErr = errors.filter((e) => !/draco|gstatic/i.test(e));
+  rec('R9. 콘솔 오류 없음', realErr.length === 0, realErr.slice(0, 3).join(' | ') || 'none');
+  await ctx.close();
+} catch (e) { rec('실사 모드 시나리오', false, String(e).slice(0, 300)); }
+
+try {
+  const { ctx, page } = await open('bad');
+  await page.waitForFunction(() => document.getElementById('maperr').classList.contains('show'), null, { timeout: 20000 });
+  const msg = await page.textContent('#maperrMsg');
+  await page.screenshot({ path: path.join(OUT, 'real-02-badkey.png') });
+  await page.click('#btn-toproc');
+  await page.waitForFunction(() => window.__sim && window.__sim.ready && window.__sim.info().map === 'proc', null, { timeout: 60000 });
+  rec('R10. 잘못된 키 → 안내 후 근사 지도로 전환', true, `msg="${msg.slice(0, 60)}…"`);
+  await ctx.close();
+} catch (e) { rec('R10. 잘못된 키 처리', false, String(e).slice(0, 300)); }
+
+await browser.close();
+const failed = results.filter((r) => !r.pass).length;
+console.log(`\n${results.length - failed}/${results.length} passed`);
+process.exit(failed ? 1 : 0);

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import { buildWorld, HOME, LANDMARKS, HALF } from './world.js';
-import { createDrone, stepDrone, windAt, GROUND_OFF } from './drone.js';
+import { buildWorld, HOME as PHOME, LANDMARKS as PLM, HALF } from './world.js';
+import { buildRealWorld } from './real.js';
+import { createDrone, stepDrone, windAt, GROUND_OFF, crash } from './drone.js';
 
 const $ = (id) => document.getElementById(id);
 const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -68,8 +69,20 @@ function applySky() {
 
 // ───────── 월드 ─────────
 let world = null;
-world = buildWorld(scene);
+let KEY = '', MAPSEL = 'proc';
+try { KEY = localStorage.getItem('jamsil-gkey') || ''; MAPSEL = localStorage.getItem('jamsil-map') || (KEY ? 'real' : 'proc'); } catch (e) { /* 저장소 없음 */ }
+const REAL = MAPSEL === 'real' && !!KEY;
+if (REAL) {
+  world = buildRealWorld(scene, renderer, camera, KEY, (msg) => showMapError(msg));
+  world.limit = 12000;
+  renderer.toneMapping = THREE.NoToneMapping; // 실사 텍스처 색을 그대로
+  sun.castShadow = false; renderer.shadowMap.enabled = false;
+  SKY.day.fog = 0xc9d6df;
+} else world = buildWorld(scene);
+const HOME = REAL ? world.home : PHOME;
+const LANDMARKS = REAL ? world.landmarks : PLM;
 applySky();
+if (REAL) scene.fog.density = 0.00003;
 
 // ───────── 드론 모델 ─────────
 function buildDroneMesh() {
@@ -102,7 +115,7 @@ const D = buildDroneMesh();
 scene.add(D.root);
 
 // ───────── 미션 체크포인트 ─────────
-const RINGS = [
+const RINGS = REAL ? world.rings : [
   { x: 200, y: 25, z: 400, name: '석촌호수 동호' },
   { x: -410, y: 78, z: 300, name: '매직아일랜드 상공' },
   { x: -250, y: 120, z: -160, name: '잠실역 사거리' },
@@ -114,13 +127,19 @@ const RINGS = [
 const RING_R = 12;
 const ringMeshes = RINGS.map((r, i) => {
   const m = new THREE.Mesh(new THREE.TorusGeometry(RING_R, 0.9, 12, 56), new THREE.MeshBasicMaterial({ color: 0xff6a1a, transparent: true, opacity: 0.9, fog: false }));
-  m.position.set(r.x, r.y, r.z);
-  const prev = i ? RINGS[i - 1] : { x: HOME.x, y: 0, z: HOME.z };
-  m.lookAt(m.position.clone().add(new THREE.Vector3(r.x - prev.x, (r.y - prev.y) * 0.3, r.z - prev.z)));
   m.visible = false; scene.add(m); return m;
 });
+function placeRings() {
+  RINGS.forEach((r, i) => {
+    const m = ringMeshes[i]; m.position.set(r.x, r.y, r.z);
+    const prev = i ? RINGS[i - 1] : { x: HOME.x, y: 0, z: HOME.z };
+    m.lookAt(m.position.clone().add(new THREE.Vector3(r.x - prev.x, (r.y - prev.y) * 0.3, r.z - prev.z)));
+  });
+  homeBeam.position.set(HOME.x, 150, HOME.z);
+}
 const homeBeam = new THREE.Mesh(new THREE.CylinderGeometry(10, 10, 300, 32, 1, true), new THREE.MeshBasicMaterial({ color: 0x4fd18b, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false, fog: false }));
-homeBeam.position.set(HOME.x, 150, HOME.z); homeBeam.visible = false; scene.add(homeBeam);
+homeBeam.visible = false; scene.add(homeBeam);
+placeRings();
 
 const mission = { active: false, idx: 0, done: false, elapsed: 0, started: false };
 let best = null; try { best = parseFloat(localStorage.getItem('jamsil-drone-best')) || null; } catch (e) { /* 저장소 없음 */ }
@@ -190,7 +209,7 @@ addEventListener('keydown', (e) => {
   switch (e.code) {
     case 'KeyC': cycleCam(); break;
     case 'KeyR': if (playing) { if (mission.active) startMission(); else resetDrone(); } break;
-    case 'KeyN': night = !night; applySky(); toast(night ? '밤' : '낮'); break;
+    case 'KeyN': if (REAL) { toast('실사 모드는 실제 촬영된 낮 풍경만 지원합니다'); break; } night = !night; applySky(); toast(night ? '밤' : '낮'); break;
     case 'KeyF': drone.flightMode = drone.flightMode === 'assist' ? 'manual' : 'assist'; toast(drone.flightMode === 'assist' ? '보조 모드: 스틱을 놓으면 고도 유지' : '수동 모드: 기울이면 고도가 떨어집니다'); break;
     case 'KeyM': mapBig = !mapBig; $('mapwrap').classList.toggle('big', mapBig); break;
     case 'KeyB': soundOn = !soundOn; toast(soundOn ? '소리 켬' : '소리 끔'); break;
@@ -287,6 +306,24 @@ $('btn-crash-menu').onclick = () => { $('crash').classList.remove('show'); pause
 $('btn-again').onclick = () => startMission();
 $('btn-free2').onclick = () => { $('done').classList.remove('show'); stopMission(); resetDrone(); };
 
+// ───────── 지도 선택 ─────────
+function saveMap(map, key) {
+  try { if (key !== undefined) localStorage.setItem('jamsil-gkey', key); localStorage.setItem('jamsil-map', map); } catch (e) { toast('이 브라우저는 설정 저장을 지원하지 않습니다'); return; }
+  location.reload();
+}
+$('mapReal').classList.toggle('on', REAL); $('mapProc').classList.toggle('on', !REAL);
+if (KEY) $('gkey').value = KEY;
+$('mapReal').onclick = () => { const k = $('gkey').value.trim(); if (!k) { $('gkey').focus(); $('realstat').textContent = 'API 키를 먼저 붙여넣으세요.'; return; } saveMap('real', k); };
+$('mapProc').onclick = () => { if (REAL) saveMap('proc'); };
+$('keySave').onclick = () => { const k = $('gkey').value.trim(); if (k) saveMap('real', k); };
+$('gkey').addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') $('keySave').click(); });
+function showMapError(msg) {
+  $('maperrMsg').textContent = `API 키가 올바른지, Map Tiles API가 사용 설정됐는지 확인하세요. (${String(msg).slice(0, 160)})`;
+  $('maperr').classList.add('show');
+}
+$('btn-rekey').onclick = () => { $('maperr').classList.remove('show'); paused = true; $('menu').classList.add('show'); $('gkey').focus(); };
+$('btn-toproc').onclick = () => saveMap('proc');
+
 let toastT = 0;
 function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); toastT = 2.6; }
 
@@ -372,11 +409,19 @@ function updateLabels() {
 
 function drawMinimap() {
   const W = mm.width, Hh = mm.height, span = mapBig ? 7000 : 2000;
-  const src = world.groundCanvas, S = src.width / (HALF * 2);
+  const src = world.groundCanvas, S = src ? src.width / (HALF * 2) : 1;
   const cx = mapBig ? 0 : drone.x, cz = mapBig ? -500 : drone.z;
   mctx.fillStyle = '#9e9b94'; mctx.fillRect(0, 0, W, Hh);
-  mctx.drawImage(src, (cx - span / 2 + HALF) * S, (cz - span / 2 + HALF) * S, span * S, span * S, 0, 0, W, Hh);
   const P = (x, z) => [(x - cx) / span * W + W / 2, (z - cz) / span * Hh + Hh / 2];
+  if (src) mctx.drawImage(src, (cx - span / 2 + HALF) * S, (cz - span / 2 + HALF) * S, span * S, span * S, 0, 0, W, Hh);
+  else {
+    mctx.fillStyle = '#1b2730'; mctx.fillRect(0, 0, W, Hh);
+    mctx.strokeStyle = 'rgba(255,255,255,.08)'; mctx.lineWidth = 1;
+    const g = 500; for (let k = Math.ceil((cx - span / 2) / g) * g; k < cx + span / 2; k += g) { const [x] = P(k, 0); mctx.beginPath(); mctx.moveTo(x, 0); mctx.lineTo(x, Hh); mctx.stroke(); }
+    for (let k = Math.ceil((cz - span / 2) / g) * g; k < cz + span / 2; k += g) { const [, z] = P(0, k); mctx.beginPath(); mctx.moveTo(0, z); mctx.lineTo(W, z); mctx.stroke(); }
+    mctx.font = '13px sans-serif'; mctx.textAlign = 'left'; mctx.textBaseline = 'middle';
+    for (const l of LANDMARKS) { const [x, z] = P(l.x, l.z); if (x < -50 || x > W + 50 || z < -20 || z > Hh + 20) continue; mctx.fillStyle = '#9fb4c4'; mctx.beginPath(); mctx.arc(x, z, 3, 0, 7); mctx.fill(); mctx.fillStyle = 'rgba(230,238,244,.85)'; mctx.fillText(l.name, x + 6, z); }
+  }
   // 롯데월드타워
   let [tx, tz] = P(0, 0); mctx.fillStyle = '#e9eef2'; mctx.strokeStyle = '#222'; mctx.lineWidth = 2; mctx.beginPath(); mctx.arc(tx, tz, mapBig ? 6 : 8, 0, 7); mctx.fill(); mctx.stroke();
   if (mission.active && !mission.done) RINGS.forEach((r, i) => {
@@ -437,7 +482,10 @@ function frame(now) {
   if (playing && !paused) {
     const inp = override ? { throttle: 0, yaw: 0, pitch: 0, roll: 0, sport: false, ...override } : readInput(dt);
     acc += dt;
+    if (REAL && !world.ready) acc = 0; // 실사 지형이 준비될 때까지 대기
+    const prev = { x: drone.x, y: drone.y, z: drone.z };
     while (acc >= FIXED) { step(FIXED, inp); acc -= FIXED; }
+    sweep(prev);
     if (audio) {
       const t = audio.ctx.currentTime, on = soundOn && !drone.crashed;
       audio.gain.gain.setTargetAtTime(on ? (drone.landed ? 0.012 : 0.045) : 0, t, 0.1);
@@ -451,9 +499,27 @@ function frame(now) {
   if (mission.active && mission.idx < RINGS.length) ringMeshes[mission.idx].material.opacity = pulse;
   render(dt);
 }
+function sweep(prev) {
+  if (!world.sweep) return;
+  const was = drone.crashed;
+  world.sweep(drone, prev, crash);
+  if (!was && drone.crashed) onCrash();
+}
+let realT = 0;
+function realFrame(dt) {
+  if (!REAL) return;
+  world.update(camera);
+  realT += dt; if (realT < 0.5) return; realT = 0;
+  if (world.ready) { placeRings(); RINGS.forEach((r) => world.fixRing(r)); }
+  $('attrib').textContent = world.attributions() ? `지도 데이터: Google · ${world.attributions()}` : 'Google';
+  const pr = Math.round((world.progress || 0) * 100);
+  $('realstat').textContent = world.failed ? '실사 지형을 불러오지 못했습니다' : world.ready ? `실사 지형 로딩 ${pr}%` : `실사 지형 불러오는 중… ${pr}%`;
+  if (playing && !world.ready && !world.failed) toast('실사 지형 불러오는 중… 잠시만 기다리세요');
+}
 function render(dt = 1 / 60) {
   syncDrone(dt);
   updateCamera(dt);
+  realFrame(dt);
   sun.position.set(drone.x + sunDir.x * 1200, drone.y + sunDir.y * 1200, drone.z + sunDir.z * 1200);
   sun.target.position.set(drone.x, drone.y, drone.z);
   sky.position.copy(camera.position); stars.position.copy(camera.position);
@@ -474,13 +540,15 @@ window.__sim = {
   ready: true,
   state: () => ({ x: drone.x, y: drone.y, z: drone.z, vx: drone.vx, vy: drone.vy, vz: drone.vz, speed: Math.hypot(drone.vx, drone.vy, drone.vz), yaw: drone.yaw, pitch: drone.pitch, roll: drone.roll, battery: drone.battery, crashed: drone.crashed, crashReason: drone.crashReason, landed: drone.landed, flightMode: drone.flightMode, cam: CAMS[camMode] }),
   setInput: (i) => { override = i ? { ...i } : null; },
-  advance: (sec) => { const inp = { throttle: 0, yaw: 0, pitch: 0, roll: 0, sport: false, ...(override || {}) }; for (let t = 0; t < sec; t += FIXED) step(FIXED, inp); return window.__sim.state(); },
+  advance: (sec) => { const inp = { throttle: 0, yaw: 0, pitch: 0, roll: 0, sport: false, ...(override || {}) }; for (let t = 0; t < sec; t += FIXED) { const prev = { x: drone.x, y: drone.y, z: drone.z }; step(FIXED, inp); sweep(prev); } return window.__sim.state(); },
   reset: () => { if (!playing) begin(false); else resetDrone(); },
   teleport: (x, y, z, yaw = 0) => { const m = drone.flightMode; drone = createDrone(x, z, yaw); drone.y = y; drone.landed = false; drone.flightMode = m; $('crash').classList.remove('show'); camSnap = true; },
   startMission: () => { if (!playing) begin(true); else startMission(); },
   mission: () => ({ active: mission.active, idx: mission.idx, total: RINGS.length, done: mission.done, elapsed: mission.elapsed }),
   rings: () => RINGS.map(({ x, y, z }) => ({ x, y, z })),
-  info: () => ({ buildings: world.buildingCount, trees: world.treeCount }),
+  info: () => ({ buildings: world.buildingCount, trees: world.treeCount, map: REAL ? 'real' : 'proc' }),
   render: () => render(1 / 60),
+  real: () => ({ map: REAL ? 'real' : 'proc', ready: REAL ? world.ready : true, failed: REAL ? world.failed : false, home: { x: HOME.x, z: HOME.z }, homeFloor: world.floorAt ? world.floorAt(HOME.x, HOME.z, 1000) : 0 }),
+  floor: (x, z) => (world.floorAt ? world.floorAt(x, z, 1000) : 0),
   fps: () => fps,
 };

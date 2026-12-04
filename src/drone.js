@@ -21,7 +21,7 @@ export function windAt(t, y) {
   return [(2.2 + Math.sin(t * 0.13) * 1.3 + Math.sin(t * 0.71) * 0.8) * k, (-1.2 + Math.cos(t * 0.17) * 1.1 + Math.sin(t * 0.93) * 0.6) * k];
 }
 
-function crash(s, reason) {
+export function crash(s, reason) {
   if (s.crashed) return;
   s.crashed = true; s.crashReason = reason; s.landed = false;
   s.spin = 6 + Math.random() * 6;
@@ -73,7 +73,7 @@ export function stepDrone(s, inp, dt, world, t) {
     s.vy -= G * dt; s.vx *= 0.99; s.vz *= 0.99;
     s.x += s.vx * dt; s.y += s.vy * dt; s.z += s.vz * dt;
     s.roll += s.spin * dt; s.pitch += s.spin * 0.6 * dt; s.yaw += s.spin * 0.3 * dt;
-    const floor = isWater(s.x, s.z) ? -0.5 : GROUND_OFF;
+    const floor = world.floorAt ? world.floorAt(s.x, s.z, s.y) + GROUND_OFF : (isWater(s.x, s.z) ? -0.5 : GROUND_OFF);
     if (s.y < floor) { s.y = floor; s.vx = s.vy = s.vz = 0; s.spin *= 0.9; }
     return;
   }
@@ -105,7 +105,12 @@ export function stepDrone(s, inp, dt, world, t) {
     ax = T * ux; ay = T * uy - G - s.vy * 0.4; az = T * uz;
     s.throttleOut = (1 + 0.95 * th) / 1.95;
   }
-  ax -= kd * (s.vx - wx); az -= kd * (s.vz - wz);
+  if (s.flightMode === 'assist') {
+    // GPS 위치 유지: 바람을 상쇄하고, 스틱을 놓으면 제자리에 멈춤
+    ax -= kd * s.vx; az -= kd * s.vz;
+    const hold = 1 - Math.min(1, Math.hypot(inp.pitch, inp.roll) * 4);
+    if (hold > 0) { ax -= s.vx * 1.6 * hold; az -= s.vz * 1.6 * hold; }
+  } else { ax -= kd * (s.vx - wx); az -= kd * (s.vz - wz); }
   if (grounded) {
     if (ay <= 0.2) { s.vx = s.vz = 0; s.vy = 0; ax = az = 0; ay = 0; }
     else s.landed = false;
@@ -117,23 +122,25 @@ export function stepDrone(s, inp, dt, world, t) {
   if (!s.landed) s.battery = Math.max(0, s.battery - drain);
 
   // 지면/수면
-  s.surface = 0;
-  if (s.y < GROUND_OFF || (s.y < GROUND_OFF + 0.05 && s.vy <= 0)) {
-    if (isWater(s.x, s.z)) {
+  s.surface = world.floorAt ? world.floorAt(s.x, s.z, Math.max(s.y, prevY)) : 0;
+  const G0 = s.surface + GROUND_OFF;
+  if (s.landed && world.floorAt) s.y = G0; // 지형 해상도가 올라오면 착지 높이 보정
+  if (s.y < G0 || (s.y < G0 + 0.05 && s.vy <= 0)) {
+    if (!world.floorAt && isWater(s.x, s.z)) {
       const where = s.z < southBank(s.x) ? '한강' : (Math.abs(s.x + 3300) < 60 ? '탄천' : '석촌호수');
       return crash(s, `${where}에 입수`);
     }
-    if (s.vy < -5 || Math.hypot(s.vx, s.vz) > 8) { s.y = GROUND_OFF; return crash(s, '지면에 충돌'); }
-    s.y = GROUND_OFF; s.vy = 0;
+    if (s.vy < -5 || Math.hypot(s.vx, s.vz) > 8) { s.y = G0; return crash(s, world.floorAt && s.surface > 15 ? '건물 옥상에 추락' : '지면에 충돌'); }
+    s.y = G0; s.vy = 0;
   }
-  collide(s, world, prevY);
+  if (world.colliders) collide(s, world, prevY);
   if (s.crashed) return;
-  const floorY = Math.max(GROUND_OFF, s.surface + GROUND_OFF);
+  const floorY = world.floorAt ? G0 : Math.max(GROUND_OFF, s.surface + GROUND_OFF);
   if (s.y <= floorY + 0.02 && s.vy <= 0.01 && Math.hypot(s.vx, s.vz) < 3 && ay <= 0.2) {
     s.landed = true; s.vx = s.vz = s.vy = 0;
   }
   if (s.y > 1500) { s.y = 1500; if (s.vy > 0) s.vy = 0; }
-  const lim = 4900;
+  const lim = world.limit || 4900;
   if (Math.abs(s.x) > lim) { s.x = Math.sign(s.x) * lim; s.vx = 0; }
   if (Math.abs(s.z) > lim) { s.z = Math.sign(s.z) * lim; s.vz = 0; }
 }
